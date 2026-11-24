@@ -134,6 +134,34 @@
         }
     </script>
     <link rel="stylesheet" href="style.css?v=v143_20261014-brand">
+
+    <!-- Issue detail readability improvements: preserve Enter line breaks without inserting HTML -->
+    <style id="aether-issue-readability-v1">
+      #issue-detail-modal .modal-card { width: min(920px, calc(100vw - 28px)); max-width: 920px; max-height: min(92vh, 1000px); display: flex; flex-direction: column; }
+      #issue-detail-modal .detail-modal-body { overflow-y: auto; overscroll-behavior: contain; padding: 18px 22px 26px; }
+      #issue-detail-modal .detail-info-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+      #issue-detail-modal .detail-info-table th { width: 154px; min-width: 120px; padding: 14px 14px 14px 4px; vertical-align: top; text-align: left; line-height: 1.55; }
+      #issue-detail-modal .detail-info-table td { padding: 14px 8px; vertical-align: top; line-height: 1.8; overflow-wrap: anywhere; word-break: break-word; }
+      #issue-detail-modal .detail-info-table tr + tr > * { border-top: 1px solid var(--bg-card-border); }
+      #issue-detail-modal #det-issue-title { font-size: 15px; line-height: 1.65; }
+      #issue-detail-modal #det-issue-action-plan,
+      #issue-detail-modal #det-issue-remarks { white-space: pre-wrap !important; overflow-wrap: anywhere; word-break: break-word; line-height: 1.9; }
+      #issue-detail-modal #det-issue-action-plan { padding: 16px 18px; border-radius: 10px; background: var(--bg-hover-item); }
+      #issue-detail-modal #det-issue-remarks { padding: 16px 18px; }
+      #issue-detail-modal textarea#issue-review-comment { width: 100%; box-sizing: border-box; min-height: 92px; resize: vertical; line-height: 1.7; white-space: pre-wrap; }
+      #issue-modal #issue-remarks, #issue-modal #issue-action-plan { min-height: 92px; line-height: 1.7; white-space: pre-wrap; resize: vertical; }
+      #issue-detail-modal .issue-review-editor { display: flex; gap: 10px; align-items: flex-end; width: 100%; }
+      #issue-detail-modal .issue-review-editor textarea { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--bg-card-border); background: var(--bg-hover-item); color: var(--text-main); font: inherit; font-size: 13px; }
+      #issue-detail-modal .issue-review-editor button { flex-shrink: 0; }
+      @media (max-width: 640px) {
+        #issue-detail-modal .modal-card { max-height: 96dvh; width: calc(100vw - 16px); }
+        #issue-detail-modal .detail-modal-body { padding: 12px; }
+        #issue-detail-modal .detail-info-table, #issue-detail-modal .detail-info-table tbody, #issue-detail-modal .detail-info-table tr, #issue-detail-modal .detail-info-table th, #issue-detail-modal .detail-info-table td { display: block; width: 100%; box-sizing: border-box; }
+        #issue-detail-modal .detail-info-table th { padding: 12px 6px 2px; border-top: 1px solid var(--bg-card-border); }
+        #issue-detail-modal .detail-info-table td { padding: 5px 6px 12px; border-top: 0 !important; }
+        #issue-detail-modal .issue-review-editor { flex-direction: column; align-items: stretch; }
+      }
+    </style>
 </head>
 <body class="dark-theme">
         <!-- Login Section -->
@@ -5859,7 +5887,7 @@
                     </div>
                     <div class="form-group span-2">
                         <label for="issue-remarks">비고</label>
-                        <input type="text" id="issue-remarks" placeholder="특이사항 기록">
+                        <textarea id="issue-remarks" rows="3" placeholder="특이사항을 작성하세요. Enter로 문단과 줄을 구분할 수 있습니다."></textarea>
                     </div>
                 </div>
                 <div class="modal-footer">
@@ -5905,7 +5933,7 @@
                     </tr>
                     <tr>
                         <th>조치 계획 및 결과</th>
-                        <td id="det-issue-action-plan" class="pre-wrap">-</td>
+                        <td id="det-issue-action-plan" class="pre-wrap" aria-label="조치 계획 및 결과: 원문 줄바꿈 유지">-</td>
                     </tr>
                     <tr>
                         <th>비고</th>
@@ -5914,8 +5942,8 @@
                     <tr>
                         <th>리스크 검토의견</th>
                         <td>
-                            <div style="display:flex; gap:8px; align-items:center; width:100%;">
-                                <input type="text" id="issue-review-comment" placeholder="검토의견을 입력하세요" style="flex:1; padding:6px 10px; border-radius:6px; border:1px solid var(--bg-card-border); background:var(--bg-hover-item); color:var(--text-main); font-size:12px;">
+                            <div class="issue-review-editor">
+                                <textarea id="issue-review-comment" rows="4" placeholder="검토의견을 입력하세요. Enter로 줄바꿈할 수 있습니다."></textarea>
                                 <button type="button" class="btn btn-xs btn-primary" id="btn-save-issue-comment" onclick="app.saveIssueReviewComment()">저장</button>
                             </div>
                         </td>
