@@ -1,6 +1,11 @@
 const https = require('https');
 const http = require('http');
 const url = require('url');
+const {
+    formatPreSpecItem,
+    formatBidItem,
+    filterAnnouncementsByQuery
+} = require('./lib/g2b-normalizer');
 
 function cleanKey(value = '') {
     if (!value) return '';
@@ -269,79 +274,7 @@ const fetchPreItems = async ({ categoryName, operation, serviceKey, params }) =>
     return { items, totalCount, error: false, warning: null };
 };
 
-const formatPreItem = (item, idx, businessType = '용역') => {
-    if (!item) return null;
-    const rawNo = item.bfSpecRgstNo || item.publicPrcureThngNo || item.rgstNo || '-';
-    const rawName = item.prcurRqstPrdnm || item.prcurRqstNm || item.publicPrcureThngNm || item.ntceNm || item.bidNtceNm || '-';
-    const rawCustomer = item.dminsttNm || item.ntceInsttNm || item.orderInsttNm || item.rcvInsttNm || '-';
-    const rawBudget = Number(item.asignBdgtAmt || item.presmptPrce || item.budget || 0);
-    
-    let rawPublishDate = '-';
-    if (item.rlseDt) rawPublishDate = item.rlseDt.substring(0, 10);
-    else if (item.rgstDt) rawPublishDate = item.rgstDt.substring(0, 10);
-    else if (item.prcureReqDt) rawPublishDate = item.prcureReqDt.substring(0, 10);
-    else if (item.rcptDt) rawPublishDate = item.rcptDt.substring(0, 10);
-    
-    let rawEndDate = '-';
-    if (item.opnyRcvClseDt) rawEndDate = item.opnyRcvClseDt.substring(0, 10);
-    else if (item.opninRcptDeadlineDt) rawEndDate = item.opninRcptDeadlineDt.substring(0, 10);
-    else if (item.opninRcptEndDt) rawEndDate = item.opninRcptEndDt.substring(0, 10);
-
-    const rawUrl = item.bfSpecRgstUrl || item.detailUrl || item.g2bUrl || `https://www.g2b.go.kr:8081/ep/preparation/prestd/preStdDtl.do?preStdRegNo=${rawNo}`;
-    const uniqueId = `PRE_SPEC-${rawNo}`;
-
-    return {
-        id: uniqueId,
-        sourceType: 'PRE_SPEC',
-        sourceLabel: '사전규격',
-        announcementType: 'pre',
-        announcementNo: rawNo,
-        title: rawName,
-        name: rawName,
-        customer: rawCustomer,
-        organization: rawCustomer,
-        budget: rawBudget,
-        registeredAt: rawPublishDate,
-        publishDate: rawPublishDate,
-        deadline: rawEndDate,
-        endDate: rawEndDate,
-        businessType: item.businessType || businessType || '용역',
-        url: rawUrl,
-        presmptPrce: Number(item.presmptPrce || 0),
-        asignBdgtAmt: Number(item.asignBdgtAmt || 0),
-        raw: item
-    };
-};
-
-const formatBidItem = (item, idx) => {
-    if (!item) return null;
-    const no = item.bidNtceNo || '-';
-    const ord = item.bidNtceOrd || '001';
-    const uniqueId = `BID-${no}-${ord}`;
-
-    return {
-        id: uniqueId,
-        sourceType: 'BID',
-        sourceLabel: '본공고',
-        announcementType: 'bid',
-        announcementNo: no,
-        announcementOrd: ord,
-        title: item.bidNtceNm || '-',
-        name: item.bidNtceNm || '-',
-        customer: item.dminsttNm || item.ntceInsttNm || '-',
-        organization: item.dminsttNm || item.ntceInsttNm || '-',
-        budget: Number(item.asignBdgtAmt || item.presmptPrce || 0),
-        registeredAt: item.bidNtceDt ? item.bidNtceDt.substring(0, 10) : '-',
-        publishDate: item.bidNtceDt ? item.bidNtceDt.substring(0, 10) : '-',
-        deadline: item.bidClseDt ? item.bidClseDt.substring(0, 10) : '-',
-        endDate: item.bidClseDt ? item.bidClseDt.substring(0, 10) : '-',
-        businessType: item.srvceDivNm || '용역',
-        url: item.bidNtceDtlUrl || item.detailUrl || '#',
-        presmptPrce: Number(item.presmptPrce || 0),
-        asignBdgtAmt: Number(item.asignBdgtAmt || 0),
-        raw: item
-    };
-};
+const formatPreItem = (item, idx, businessType = '용역') => formatPreSpecItem(item, idx, businessType);
 
 const fetchAllPreSpecCategories = async (preServiceKey, bgngDt, endDt, clientPage, clientLimit, searchKeyword = '', dminsttNm = '') => {
     const isSearch = !!(searchKeyword || dminsttNm);
@@ -357,6 +290,7 @@ const fetchAllPreSpecCategories = async (preServiceKey, bgngDt, endDt, clientPag
 
     const tasks = categories.map(async (cat) => {
         const paramsObj = {
+            inqryDiv: '1',
             numOfRows: String(clientLimit),
             pageNo: String(clientPage),
             inqryBgnDt: preBgn12,
@@ -375,6 +309,7 @@ const fetchAllPreSpecCategories = async (preServiceKey, bgngDt, endDt, clientPag
 
         if ((!res.items || res.items.length === 0) && !res.error) {
             const paramsObj8 = {
+                inqryDiv: '1',
                 numOfRows: String(clientLimit),
                 pageNo: String(clientPage),
                 inqryBgnDt: preBgn8,
@@ -503,15 +438,20 @@ module.exports = async (req, res) => {
         // ─────────────────────────────────────────
         if (serviceType === 'bid') {
             console.log(`[API /api/g2b/bid Execution] Executing Main Bidding query...`);
+            const bidNtceNo = String(query.bidNtceNo || '').trim();
             const { inqryBgnDt: bidBgn, inqryEndDt: bidEnd } = normalizeBidDateRange(bgngDt, endDt);
             const paramsObj = {
                 numOfRows: String(clientLimit),
                 pageNo: String(clientPage),
-                inqryDiv: '1',
-                inqryBgnDt: bidBgn,
-                inqryEndDt: bidEnd,
+                inqryDiv: bidNtceNo ? '2' : '1',
                 type: 'json'
             };
+            if (bidNtceNo) {
+                paramsObj['bidNtceNo'] = bidNtceNo;
+            } else {
+                paramsObj['inqryBgnDt'] = bidBgn;
+                paramsObj['inqryEndDt'] = bidEnd;
+            }
             if (bidNtceNm) paramsObj['bidNtceNm'] = bidNtceNm;
             if (dminsttNm) paramsObj['dminsttNm'] = dminsttNm;
 
@@ -519,6 +459,7 @@ module.exports = async (req, res) => {
             const formatted = items.map((item, idx) => formatBidItem(item, idx)).filter(Boolean);
 
             res.status(200).json({
+                error: false,
                 announcements: formatted,
                 totalCount,
                 serviceType: 'bid',
@@ -556,15 +497,17 @@ module.exports = async (req, res) => {
             totalCount += (bidRes.value || []).length;
         }
         if (preRes.status === 'fulfilled') {
-            combined = combined.concat(preRes.value?.items || []);
-            totalCount += preRes.value?.totalCount || (preRes.value?.items || []).length;
+            const preItems = filterAnnouncementsByQuery(preRes.value?.items || [], { bidNtceNm, dminsttNm });
+            combined = combined.concat(preItems);
+            totalCount += (bidNtceNm || dminsttNm) ? preItems.length : (preRes.value?.totalCount || preItems.length);
             if (preRes.value?.warnings) warnings = warnings.concat(preRes.value.warnings);
         }
 
-        combined.sort((a, b) => (a.publishDate < b.publishDate ? 1 : -1));
+        combined.sort((a, b) => ((a.publishDate || '') < (b.publishDate || '') ? 1 : -1));
         const pagedCombined = combined.slice((clientPage - 1) * clientLimit, clientPage * clientLimit);
 
         res.status(200).json({
+            error: false,
             announcements: pagedCombined,
             totalCount,
             warnings,

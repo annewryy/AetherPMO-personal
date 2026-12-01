@@ -1,3 +1,8 @@
+const {
+    formatPreSpecItem,
+    filterAnnouncementsByQuery
+} = require('./lib/g2b-normalizer');
+
 const PRE_SPEC_BASE_URL =
     'https://apis.data.go.kr/1230000/ao/HrcspSsstndrdInfoService';
 
@@ -7,6 +12,17 @@ const OPERATIONS_GENERAL = {
     '물품': 'getPublicPrcureThngInfoThng',
     '외자': 'getPublicPrcureThngInfoFrgcpt'
 };
+
+function getDefaultDateRange() {
+    const today = new Date();
+    const past = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const fmt = (d) =>
+        `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    return {
+        beginDate: `${fmt(past)}0000`,
+        endDate: `${fmt(today)}2359`
+    };
+}
 
 function cleanKey(value = '') {
     if (!value) return '';
@@ -137,54 +153,22 @@ async function fetchCategory({
     return {
         category,
         totalCount: Number(body.totalCount || items.length),
-        items: items.map(item => ({
-            sourceType: 'PRE_SPEC',
-            sourceLabel: '사전규격',
-            businessType: category,
-            id:
-                item.bfSpecRgstNo ||
-                item.priorSpecRgstNo ||
-                item.ssstndrdRgstNo ||
-                '',
-            title:
-                item.prdctNm ||
-                item.bizNm ||
-                item.ssstndrdNm ||
-                item.prdctClsfcNoNm ||
-                '',
-            organization:
-                item.dminsttNm ||
-                item.orderInsttNm ||
-                item.rlDminsttNm ||
-                '',
-            budget: Number(
-                item.asignBdgtAmt ||
-                item.presmptPrce ||
-                item.budgetAmt ||
-                0
-            ),
-            registeredAt:
-                item.rgstDt ||
-                item.publicDt ||
-                item.rcptDt ||
-                '',
-            deadline:
-                item.opninRgstClseDt ||
-                item.opninRcptClseDt ||
-                item.opninRcptClseDate ||
-                item.opninRcptEndDt ||
-                '',
-            attachmentUrl:
-                item.specDocFileUrl1 ||
-                item.specDocFileUrl2 ||
-                item.specDocFileUrl3 ||
-                '',
-            raw: item
-        }))
+        items: items
+            .map((item, idx) => formatPreSpecItem(item, idx, category))
+            .filter(Boolean)
     };
 }
 
 module.exports = async function handler(req, res) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Cache-Control, Pragma');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+
+    if (req.method === 'OPTIONS') {
+        return res.status(200).end();
+    }
+
     const serviceKey = cleanKey(
         process.env.G2B_PRE_SERVICE_KEY ||
         process.env.G2B_API_KEY ||
@@ -200,18 +184,33 @@ module.exports = async function handler(req, res) {
         });
     }
 
-    const pageNo = Number(req.query.pageNo || 1);
-    const numOfRows = Number(req.query.numOfRows || 100);
+    const query = {};
+    if (req.query && typeof req.query === 'object') {
+        Object.assign(query, req.query);
+    }
+    if (req.url) {
+        try {
+            const reqUrl = req.url.startsWith('http') ? req.url : `http://localhost${req.url}`;
+            const parsedUrl = new URL(reqUrl);
+            parsedUrl.searchParams.forEach((val, key) => {
+                if (query[key] === undefined) query[key] = val;
+            });
+        } catch (e) {}
+    }
 
-    const beginDate = toApiDate(
-        req.query.bgngDt || req.query.inqryBgnDt,
-        '0000'
-    );
+    const pageNo = Number(query.pageNo || 1);
+    const numOfRows = Number(query.numOfRows || 100);
+    const bidNtceNm = String(query.bidNtceNm || query.bfSpecRgstNo || '').trim();
+    const dminsttNm = String(query.dminsttNm || '').trim();
 
-    const endDate = toApiDate(
-        req.query.endDt || req.query.inqryEndDt,
-        '2359'
-    );
+    const defaultRange = getDefaultDateRange();
+    const beginDate =
+        toApiDate(query.bgngDt || query.inqryBgnDt, '0000') ||
+        defaultRange.beginDate;
+
+    const endDate =
+        toApiDate(query.endDt || query.inqryEndDt, '2359') ||
+        defaultRange.endDate;
 
     const categories = [
         {
@@ -245,7 +244,7 @@ module.exports = async function handler(req, res) {
         )
     );
 
-    const announcements = [];
+    let announcements = [];
     const warnings = [];
     let totalCount = 0;
 
@@ -274,11 +273,18 @@ module.exports = async function handler(req, res) {
         });
     }
 
+    const hasFilter = Boolean(bidNtceNm || (dminsttNm && dminsttNm !== 'all' && dminsttNm !== '전체'));
+    if (hasFilter) {
+        announcements = filterAnnouncementsByQuery(announcements, { bidNtceNm, dminsttNm });
+        totalCount = announcements.length;
+    }
+
     return res.status(200).json({
         error: false,
         serviceType: 'prespec',
         totalCount,
         announcements,
-        warnings
+        warnings,
+        path: '/api/g2b/prespec'
     });
 };

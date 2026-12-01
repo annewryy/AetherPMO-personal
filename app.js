@@ -9380,25 +9380,33 @@ renderTodayTasksRoleBased(todayStr) {
 
 
     async registerBiddingProjectFromG2B(announcementNo) {
-        const ann = this.g2bAnnouncementsMap[announcementNo] ||
-                    (this.state.g2bOriginalItems || []).find(a => a.announcementNo === announcementNo) ||
-                    (this.state.g2bAnnouncements || []).find(a => a.announcementNo === announcementNo);
-        if (!ann) {
+        const cleanNo = String(announcementNo || '').trim().replace(/^PRE_SPEC-/, '');
+        if (!cleanNo || cleanNo === '-' || cleanNo === 'undefined') {
+            alert('유효한 공고번호가 없어 프로젝트를 등록할 수 없습니다.');
+            return;
+        }
+        const rawAnn = this.g2bAnnouncementsMap[cleanNo] ||
+                    this.g2bAnnouncementsMap[announcementNo] ||
+                    (this.state.g2bOriginalItems || []).find(a => a.announcementNo === cleanNo || a.id === announcementNo || a.id === `PRE_SPEC-${cleanNo}`) ||
+                    (this.state.g2bAnnouncements || []).find(a => a.announcementNo === cleanNo || a.id === announcementNo || a.id === `PRE_SPEC-${cleanNo}`);
+        if (!rawAnn) {
             alert('공고 정보를 찾을 수 없습니다.');
             return;
         }
+        const ann = this.normalizeG2BAnnouncement(rawAnn);
+        const effectiveNo = ann.announcementNo !== '-' ? ann.announcementNo : cleanNo;
 
         // Check if already exists in projects (using name, code or sourceReferenceNo)
         const exists = this.state.projects.some(p =>
-            p.projectCode === announcementNo ||
-            p.bidNumber === announcementNo ||
-            p.sourceReferenceNo === announcementNo
+            p.projectCode === effectiveNo ||
+            p.bidNumber === effectiveNo ||
+            p.sourceReferenceNo === effectiveNo
         );
         if (exists) {
             const existingProj = this.state.projects.find(p =>
-                p.projectCode === announcementNo ||
-                p.bidNumber === announcementNo ||
-                p.sourceReferenceNo === announcementNo
+                p.projectCode === effectiveNo ||
+                p.bidNumber === effectiveNo ||
+                p.sourceReferenceNo === effectiveNo
             );
             alert(`이미 등록된 프로젝트입니다. (프로젝트명: ${existingProj.name})`);
             return;
@@ -9421,30 +9429,31 @@ renderTodayTasksRoleBased(todayStr) {
         // 내부 코드가 없다면 자동 생성하여 UNIQUE 제약조건 충족시킴
         const tempProjectCode = this.generateNextProjectCode();
 
-        const isPre = ann.announcementType === 'pre';
+        const isPre = ann.announcementType === 'pre' || ann.sourceType === 'PRE_SPEC';
         const projectDesc = isPre
-            ? `${ann.announcementNo} 나라장터 연계 사전규격 검토 프로젝트`
-            : `${ann.announcementNo} 나라장터 연계 입찰 참여 프로젝트`;
+            ? `${effectiveNo} 나라장터 연계 사전규격 검토 프로젝트`
+            : `${effectiveNo} 나라장터 연계 입찰 참여 프로젝트`;
         const projectStatus = isPre ? 'PRE_REVIEW' : 'Bidding';
         const projectBidStatus = isPre ? null : '제안 준비중';
         const projectSourceType = isPre ? 'PRE_SPEC' : 'BID_NOTICE';
+        const isIsoDate = (val) => typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
 
         const projData = {
             project_code: tempProjectCode,
-            project_name: ann.name,
+            project_name: ann.name !== '-' ? ann.name : `나라장터 공고 ${effectiveNo}`,
             desc: projectDesc,
             dept: '기획팀',
             pm_name: '미지정',
-            start_date: ann.publishDate || null,
-            end_date: ann.endDate || null,
-            customer: ann.customer,
-            customer_name: ann.customer,
-            budget: ann.budget,
-            project_budget: ann.budget,
-            bid_number: ann.announcementNo, // 공고번호는 bid_number에 명시적 보관
-            source_reference_no: ann.announcementNo,
+            start_date: isIsoDate(ann.publishDate) ? ann.publishDate : null,
+            end_date: isIsoDate(ann.endDate) ? ann.endDate : null,
+            customer: ann.customer !== '-' ? ann.customer : '미정',
+            customer_name: ann.customer !== '-' ? ann.customer : '미정',
+            budget: Number(ann.budget) || 0,
+            project_budget: Number(ann.budget) || 0,
+            bid_number: effectiveNo, // 공고번호는 bid_number에 명시적 보관
+            source_reference_no: effectiveNo,
             source_type: projectSourceType,
-            business_type: '용역',
+            business_type: ann.businessType || '용역',
             status: projectStatus,
             bid_status: projectBidStatus,
             progress: 0,
@@ -10950,13 +10959,205 @@ renderTodayTasksRoleBased(todayStr) {
         }
     }
 
+    /**
+     * 나라장터 본공고/사전규격 API 응답 및 하위 호환 데이터를 공통 스키마로 정규화.
+     * 공고번호·공고명·수요기관·일자 등 필수 값 누락 시 undefined 대신 안전한 기본값('-') 반환.
+     */
+    normalizeG2BAnnouncement(item, fallbackType = '') {
+        const src = (item && typeof item === 'object') ? item : {};
+        const raw = (src.raw && typeof src.raw === 'object')
+            ? src.raw
+            : ((src.rawItem && typeof src.rawItem === 'object') ? src.rawItem : {});
+
+        const pickText = (candidates, fallback = '-') => {
+            for (const val of candidates) {
+                if (val === undefined || val === null) continue;
+                const s = String(val).trim();
+                if (s && s.toLowerCase() !== 'undefined' && s.toLowerCase() !== 'null') {
+                    return s;
+                }
+            }
+            return fallback;
+        };
+
+        const pickNumber = (...candidates) => {
+            for (const val of candidates) {
+                if (val === undefined || val === null || val === '') continue;
+                const cleaned = typeof val === 'string' ? val.replace(/,/g, '').trim() : val;
+                if (cleaned === '') continue;
+                const num = Number(cleaned);
+                if (Number.isFinite(num) && num > 0) return num;
+            }
+            return 0;
+        };
+
+        const normalizeDateOnly = (val) => {
+            if (val === undefined || val === null) return '-';
+            const s = String(val).trim();
+            if (!s || s === '-' || s.toLowerCase() === 'undefined' || s.toLowerCase() === 'null') return '-';
+            const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+            if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+            const sep = s.match(/^(\d{4})[/.](\d{2})[/.](\d{2})/);
+            if (sep) return `${sep[1]}-${sep[2]}-${sep[3]}`;
+            const digits = s.match(/^(\d{4})(\d{2})(\d{2})/);
+            if (digits) return `${digits[1]}-${digits[2]}-${digits[3]}`;
+            return '-';
+        };
+
+        const rawType = String(src.announcementType || src.sourceType || fallbackType || '').toLowerCase();
+        const isPre =
+            rawType === 'pre' ||
+            rawType === 'prespec' ||
+            rawType === 'pre_spec' ||
+            src.sourceType === 'PRE_SPEC' ||
+            src.sourceLabel === '사전규격' ||
+            Boolean(raw.bfSpecRgstNo && !raw.bidNtceNo);
+
+        const rawIdClean = src.id
+            ? String(src.id).trim().replace(/^(PRE_SPEC|BID)-/i, '')
+            : '';
+
+        const announcementNo = pickText([
+            src.announcementNo,
+            raw.bfSpecRgstNo,
+            raw.priorSpecRgstNo,
+            raw.ssstndrdRgstNo,
+            raw.bidNtceNo,
+            raw.untyNtceNo,
+            isPre ? rawIdClean : ''
+        ], '-');
+
+        const announcementOrd = isPre
+            ? ''
+            : pickText([src.announcementOrd, raw.bidNtceOrd], '000');
+
+        const name = pickText([
+            src.name,
+            src.title,
+            raw.prdctClsfcNoNm,
+            raw.prdctNm,
+            raw.bizNm,
+            raw.ssstndrdNm,
+            raw.bidNtceNm,
+            raw.ntceNm
+        ], '-');
+
+        const customer = pickText([
+            src.customer,
+            src.organization,
+            raw.rlDminsttNm,
+            raw.dminsttNm,
+            raw.orderInsttNm,
+            raw.ntceInsttNm
+        ], '-');
+
+        const ntceInsttNm = pickText([
+            src.ntceInsttNm,
+            raw.ntceInsttNm,
+            raw.orderInsttNm,
+            customer
+        ], '-');
+
+        const publishDate = normalizeDateOnly(
+            src.publishDate ||
+            src.registeredAt ||
+            raw.bidNtceDt ||
+            raw.rgstDt ||
+            raw.rlseDt ||
+            raw.publicDt ||
+            raw.rcptDt
+        );
+
+        const endDate = normalizeDateOnly(
+            src.endDate ||
+            src.deadline ||
+            raw.bidClseDt ||
+            raw.opninRgstClseDt ||
+            raw.opninRcptClseDt ||
+            raw.opninRcptClseDate ||
+            raw.opnyRcvClseDt ||
+            raw.opninRcptDeadlineDt ||
+            raw.opninRcptEndDt
+        );
+
+        const asignBdgtAmt = pickNumber(src.asignBdgtAmt, raw.asignBdgtAmt);
+        const presmptPrce = pickNumber(src.presmptPrce, raw.presmptPrce);
+        const budget = pickNumber(src.budget, src.asignBdgtAmt, src.presmptPrce, raw.asignBdgtAmt, raw.presmptPrce);
+
+        const businessType = pickText([
+            src.businessType,
+            raw.srvceDivNm,
+            raw.bsnsDivNm
+        ], '용역');
+
+        const fallbackUrl = announcementNo !== '-'
+            ? (isPre
+                ? `https://www.g2b.go.kr:8081/ep/preparation/prestd/preStdDtl.do?preStdRegNo=${encodeURIComponent(announcementNo)}`
+                : `https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=${encodeURIComponent(announcementNo)}&bidPbancOrd=${encodeURIComponent(announcementOrd || '000')}`)
+            : '#';
+
+        const url = pickText([
+            src.url,
+            raw.bidNtceDtlUrl,
+            raw.bidNtceUrl,
+            raw.bfSpecRgstUrl,
+            raw.detailUrl,
+            raw.g2bUrl
+        ], '') || fallbackUrl;
+
+        const attachmentUrl = pickText([
+            src.attachmentUrl,
+            raw.specDocFileUrl1,
+            raw.specDocFileUrl2,
+            raw.ntceSpecDocUrl1,
+            raw.stdNtceDocUrl
+        ], '');
+
+        const normalizedId = pickText([src.id], '') || (
+            announcementNo !== '-'
+                ? (isPre ? `PRE_SPEC-${announcementNo}` : `BID-${announcementNo}-${announcementOrd}`)
+                : (isPre ? 'PRE_SPEC-UNKNOWN' : 'BID-UNKNOWN')
+        );
+
+        return {
+            ...src,
+            id: normalizedId,
+            sourceType: isPre ? 'PRE_SPEC' : 'BID',
+            sourceLabel: isPre ? '사전규격' : '본공고',
+            announcementType: isPre ? 'pre' : 'bid',
+            announcementNo,
+            announcementOrd,
+            name,
+            title: name,
+            customer,
+            organization: customer,
+            ntceInsttNm,
+            publishDate,
+            registeredAt: publishDate,
+            endDate,
+            deadline: endDate,
+            budget,
+            asignBdgtAmt,
+            presmptPrce,
+            businessType,
+            url,
+            attachmentUrl,
+            cntrctCnclsMthdNm: pickText([src.cntrctCnclsMthdNm, raw.cntrctCnclsMthdNm], ''),
+            bidBeginDt: pickText([src.bidBeginDt, raw.bidBeginDt], ''),
+            bidClseDt: pickText([src.bidClseDt, raw.bidClseDt], ''),
+            opengDt: pickText([src.opengDt, raw.opengDt], ''),
+            raw
+        };
+    }
+
     renderG2BAnnouncements() {
         console.log('[renderG2BAnnouncements executing...]');
         const tbody = document.getElementById('g2b-announcements-tbody');
         if (!tbody) return;
 
-        const searchVal = this.safeText(document.getElementById('g2b-search-input').value).trim();
-        const announcements = this.state.g2bAnnouncements || [];
+        const searchInputEl = document.getElementById('g2b-search-input');
+        const searchVal = this.safeText(searchInputEl ? searchInputEl.value : '').trim();
+        const announcements = (this.state.g2bAnnouncements || []).map(a => this.normalizeG2BAnnouncement(a));
 
         const filtered = announcements.filter(ann => {
             const matchSearch = !searchVal ||
@@ -10976,9 +11177,10 @@ renderTodayTasksRoleBased(todayStr) {
         today.setHours(0,0,0,0);
 
         const isValidDate = (d) => d instanceof Date && !isNaN(d.getTime());
+        const jsEsc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
         filtered.forEach(ann => {
-            const end = ann.endDate ? new Date(ann.endDate) : null;
+            const end = (ann.endDate && ann.endDate !== '-') ? new Date(ann.endDate) : null;
 
             let dDayText = '-';
             let dDayClass = 'dday-normal';
@@ -11003,47 +11205,62 @@ renderTodayTasksRoleBased(todayStr) {
                 dDayClass = 'dday-normal';
             }
 
+            const hasValidNo = ann.announcementNo && ann.announcementNo !== '-';
             // Check if already registered (using name, projectCode, or sourceReferenceNo)
-            const isRegistered = this.state.projects.some(p =>
-                p.name === ann.name ||
+            const isRegistered = hasValidNo && this.state.projects.some(p =>
+                (ann.name !== '-' && p.name === ann.name) ||
                 p.projectCode === ann.announcementNo ||
+                p.bidNumber === ann.announcementNo ||
                 p.sourceReferenceNo === ann.announcementNo
             );
 
+            const isPre = ann.announcementType === 'pre' || ann.sourceType === 'PRE_SPEC';
             const tr = document.createElement('tr');
             tr.style.height = '68px'; // 행 고정 높이 적용
-            const typeLabel = ann.announcementType === 'pre' ? '사전규격' : '본공고';
-            const typeStyle = ann.announcementType === 'pre'
+            const typeLabel = isPre ? '사전규격' : '본공고';
+            const typeStyle = isPre
                 ? 'background:rgba(139,92,246,0.15);color:#8b5cf6;border:1px solid rgba(139,92,246,0.35);'
                 : 'background:rgba(16,185,129,0.15);color:#10b981;border:1px solid rgba(16,185,129,0.35);';
 
-            const actionBtn = isRegistered
-                ? `<button class="btn btn-xs btn-outline" disabled style="opacity:0.6; cursor:not-allowed; width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;"><i data-lucide="check" style="width:11px; height:11px; margin-right:4px;"></i>완료</button>`
-                : (ann.announcementType === 'pre'
-                    ? `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${ann.announcementNo}')" style="background-color:#8b5cf6; border-color:#8b5cf6; width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i>검토</button>`
-                    : `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${ann.announcementNo}')" style="width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i>등록</button>`
+            const safeNoJs = jsEsc(ann.announcementNo);
+            const safeOrdJs = jsEsc(ann.announcementOrd || '000');
+            const actionBtn = !hasValidNo
+                ? `<button class="btn btn-xs btn-outline" disabled style="opacity:0.5; cursor:not-allowed; width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;">등록불가</button>`
+                : (isRegistered
+                    ? `<button class="btn btn-xs btn-outline" disabled style="opacity:0.6; cursor:not-allowed; width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;"><i data-lucide="check" style="width:11px; height:11px; margin-right:4px;"></i>완료</button>`
+                    : (isPre
+                        ? `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}')" style="background-color:#8b5cf6; border-color:#8b5cf6; width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i>검토</button>`
+                        : `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}')" style="width: 85px; justify-content: center; font-size:11px; padding: 2px 4px;"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i>등록</button>`
+                    )
                 );
+
+            const hasValidUrl = ann.url && ann.url !== '#';
+            const originalLinkHtml = hasValidUrl
+                ? `<a href="${this.escapeHtml(ann.url)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-outline" style="font-size:11px; width: 85px; justify-content: center; padding: 2px 4px;"><i data-lucide="external-link" style="width:11px;height:11px;margin-right:3px;"></i>원문보기</a>`
+                : `<span class="btn btn-xs btn-outline" style="font-size:11px; width: 85px; justify-content: center; padding: 2px 4px; opacity:0.45; cursor:not-allowed;">링크없음</span>`;
+
+            const detailOnclick = isPre
+                ? `app.openG2BPreSpecificationDetailPage('${safeNoJs}')`
+                : `app.openG2BAnnouncementDetailPage('${safeNoJs}', '${safeOrdJs}')`;
 
             tr.innerHTML = `
                 <td>
                     <div style="display: flex; flex-direction: column; gap: 4px;">
                         <span style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;white-space:nowrap;width:fit-content;${typeStyle}">${typeLabel}</span>
-                        <button type="button" class="font-bold text-xs g2b-notice-title-link" data-bid-notice-no="${ann.announcementNo}" data-bid-notice-ord="${ann.announcementOrd || '001'}" style="max-width: 240px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.4;" title="${ann.name}" onclick="${ann.announcementType === 'pre' || ann.sourceType === 'PRE_SPEC' ? `app.openG2BPreSpecificationDetailPage('${ann.announcementNo}')` : `app.openG2BAnnouncementDetailPage('${ann.announcementNo}', '${ann.announcementOrd || '001'}')`}">${ann.name}</button>
+                        <button type="button" class="font-bold text-xs g2b-notice-title-link" data-bid-notice-no="${this.escapeHtml(ann.announcementNo)}" data-bid-notice-ord="${this.escapeHtml(ann.announcementOrd || '000')}" style="max-width: 240px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.4;" title="${this.escapeHtml(ann.name)}" onclick="${detailOnclick}">${this.escapeHtml(ann.name)}</button>
                     </div>
                 </td>
-                <td class="text-xs font-bold">${ann.customer}</td>
-                <td class="text-xs text-muted font-bold" style="font-family: monospace;">${ann.announcementNo}</td>
-                <td class="text-xs text-muted" style="white-space: nowrap;">${ann.publishDate}</td>
+                <td class="text-xs font-bold">${this.escapeHtml(ann.customer)}</td>
+                <td class="text-xs text-muted font-bold" style="font-family: monospace;">${this.escapeHtml(ann.announcementNo)}</td>
+                <td class="text-xs text-muted" style="white-space: nowrap;">${this.escapeHtml(ann.publishDate)}</td>
                 <td class="text-xs font-bold text-success" style="text-align:right;">${ann.budget ? ann.budget.toLocaleString() + ' 원' : '-'}</td>
                 <td class="text-xs text-muted" style="white-space: nowrap;">
-                    <div>${ann.endDate || '-'}</div>
+                    <div>${this.escapeHtml(ann.endDate)}</div>
                     <div style="margin-top:2px;"><span class="d-day-badge ${dDayClass}" style="font-size:10px; padding:2px 6px;">${dDayText}</span></div>
                 </td>
                 <td class="text-center">
                     <div style="display: flex; flex-direction: column; gap: 4px; align-items: center;">
-                        <a href="${ann.url}" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-outline" style="font-size:11px; width: 85px; justify-content: center; padding: 2px 4px;">
-                            <i data-lucide="external-link" style="width:11px;height:11px;margin-right:3px;"></i>원문보기
-                        </a>
+                        ${originalLinkHtml}
                         ${actionBtn}
                     </div>
                 </td>
@@ -11309,8 +11526,11 @@ renderTodayTasksRoleBased(todayStr) {
                         console.error(`[G2B ${resType} Fetch Error]:`, data?.message || err?.message);
                         partialError = true;
                     } else {
-                        mergedAnnouncements = mergedAnnouncements.concat(data.announcements || []);
-                        totalCount += data.totalCount || (data.announcements || []).length;
+                        const normalizedList = (data.announcements || [])
+                            .filter(Boolean)
+                            .map(item => this.normalizeG2BAnnouncement(item, resType));
+                        mergedAnnouncements = mergedAnnouncements.concat(normalizedList);
+                        totalCount += data.totalCount || normalizedList.length;
                     }
                 } else {
                     partialError = true;
@@ -11354,6 +11574,12 @@ renderTodayTasksRoleBased(todayStr) {
             let deadlineLimit = endVal ? new Date(endVal + 'T23:59:59') : new Date(todayStart);
             if (!endVal) deadlineLimit.setMonth(deadlineLimit.getMonth() + 1);
 
+            const parseSortDateTs = (dateVal, fallbackTs) => {
+                if (!dateVal || dateVal === '-' || dateVal === '마감일 미정') return fallbackTs;
+                const ts = new Date(dateVal).getTime();
+                return isNaN(ts) ? fallbackTs : ts;
+            };
+
             const activeByDeadline = mergedAnnouncements.filter(ann => {
                 if (!ann.endDate || ann.endDate === '-' || ann.endDate === '마감일 미정') return false;
                 const d = new Date(ann.endDate);
@@ -11364,18 +11590,14 @@ renderTodayTasksRoleBased(todayStr) {
 
             // 마감일 임박순(오름차순) 정렬
             activeByDeadline.sort((a, b) => {
-                const dA = new Date(a.endDate).getTime();
-                const dB = new Date(b.endDate).getTime();
-                return dA - dB;
+                return parseSortDateTs(a.endDate, Infinity) - parseSortDateTs(b.endDate, Infinity);
             });
 
             if (activeByDeadline.length > 0) {
                 mergedAnnouncements = activeByDeadline;
             } else {
                 mergedAnnouncements.sort((a, b) => {
-                    const dA = new Date(a.endDate || '2099-12-31').getTime();
-                    const dB = new Date(b.endDate || '2099-12-31').getTime();
-                    return dA - dB;
+                    return parseSortDateTs(a.endDate, Infinity) - parseSortDateTs(b.endDate, Infinity);
                 });
             }
 
@@ -11384,10 +11606,13 @@ renderTodayTasksRoleBased(todayStr) {
             this.state.g2bAnnouncements = this.state.g2bOriginalItems;
             this.state.g2bTotalCount = totalCount;
 
-            // 공고 객체 캐싱 맵 적재 (등록 시 find 에러 영구 해결)
+            // 공고 객체 캐싱 맵 적재 (등록/상세보기 시 find 에러 영구 해결)
             this.state.g2bOriginalItems.forEach(ann => {
-                if (ann.announcementNo) {
+                if (ann.announcementNo && ann.announcementNo !== '-') {
                     this.g2bAnnouncementsMap[ann.announcementNo] = ann;
+                }
+                if (ann.id) {
+                    this.g2bAnnouncementsMap[ann.id] = ann;
                 }
             });
 
@@ -11470,21 +11695,26 @@ renderTodayTasksRoleBased(todayStr) {
         }
 
         // 1. Local memory lookup
-        let item = (this.state.g2bOriginalItems || []).find(a => a.announcementNo === cleanNo || a.id === `PRE_SPEC-${cleanNo}`) ||
-            (this.state.g2bFilteredItems || []).find(a => a.announcementNo === cleanNo || a.id === `PRE_SPEC-${cleanNo}`) ||
-            this.g2bAnnouncementsMap[cleanNo];
+        let item = (this.state.g2bOriginalItems || []).find(a => a.announcementNo === cleanNo || a.id === cleanNo || a.id === `PRE_SPEC-${cleanNo}`) ||
+            (this.state.g2bFilteredItems || []).find(a => a.announcementNo === cleanNo || a.id === cleanNo || a.id === `PRE_SPEC-${cleanNo}`) ||
+            this.g2bAnnouncementsMap[cleanNo] ||
+            this.g2bAnnouncementsMap[`PRE_SPEC-${cleanNo}`];
 
         // 2. Re-fetch if refreshed or accessed directly by URL
         if (!item) {
             try {
                 this.showToast('사전규격 상세 정보를 불러오는 중입니다...', 'info');
-                const res = await fetch(`/api/g2b?serviceType=preSpec&bidNtceNm=${encodeURIComponent(cleanNo)}&_t=${Date.now()}`, {
+                const res = await fetch(`/api/g2b/preSpec?bidNtceNm=${encodeURIComponent(cleanNo)}&_t=${Date.now()}`, {
                     cache: 'no-store',
                     headers: { 'Accept': 'application/json' }
                 });
                 const data = await res.json();
                 if (data && data.announcements && data.announcements.length > 0) {
-                    item = data.announcements.find(a => a.announcementNo === cleanNo) || data.announcements[0];
+                    const normalized = data.announcements.map(a => this.normalizeG2BAnnouncement(a, 'preSpec'));
+                    item = normalized.find(a => a.announcementNo === cleanNo || a.id === `PRE_SPEC-${cleanNo}`) || normalized[0];
+                    if (item && item.announcementNo !== '-') {
+                        this.g2bAnnouncementsMap[item.announcementNo] = item;
+                    }
                 }
             } catch (e) {
                 console.warn('[G2B PreSpec Re-fetch Error]:', e);
@@ -11508,42 +11738,61 @@ renderTodayTasksRoleBased(todayStr) {
                 deadline: '-',
                 endDate: '-',
                 businessType: '용역',
-                url: `https://www.g2b.go.kr:8081/ep/preparation/prestd/preStdDtl.do?preStdRegNo=${cleanNo}`,
+                url: `https://www.g2b.go.kr:8081/ep/preparation/prestd/preStdDtl.do?preStdRegNo=${encodeURIComponent(cleanNo)}`,
                 raw: {}
             };
         }
 
+        item = this.normalizeG2BAnnouncement(item, 'preSpec');
         this.renderG2BPreDetailPageHtml(item);
         await this.switchView('projects-g2b-pre-detail', null, { updateHash: false });
         if (window.lucide) window.lucide.createIcons();
     }
 
-    renderG2BPreDetailPageHtml(item) {
+    renderG2BPreDetailPageHtml(rawItem) {
         const container = document.getElementById('g2b-pre-detail-container');
         if (!container) return;
 
+        const item = this.normalizeG2BAnnouncement(rawItem, 'preSpec');
         const raw = item.raw || {};
-        const isRegistered = this.state.projects.some(p =>
+        const hasValidNo = item.announcementNo && item.announcementNo !== '-';
+        const jsEsc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const safeNoJs = jsEsc(item.announcementNo);
+
+        const isRegistered = hasValidNo && this.state.projects.some(p =>
             p.projectCode === item.announcementNo ||
             p.bidNumber === item.announcementNo ||
             p.sourceReferenceNo === item.announcementNo
         );
 
-        const linkedProject = this.state.projects.find(p =>
+        const linkedProject = hasValidNo ? this.state.projects.find(p =>
             p.projectCode === item.announcementNo ||
             p.bidNumber === item.announcementNo ||
             p.sourceReferenceNo === item.announcementNo
-        );
+        ) : null;
 
         const typeBadge = `<span class="chip badge-cat" style="background-color: var(--primary-light); color: #8b5cf6; border-color: rgba(139, 92, 246, 0.2); font-weight: 800;">사전규격</span>`;
 
-        const actionBtn = isRegistered
-            ? `<button class="btn btn-outline btn-sm" disabled style="opacity:0.6; cursor:not-allowed;"><i data-lucide="check" style="width:14px; height:14px; margin-right:4px;"></i> 검토 등록 완료</button>`
-            : `<button class="btn btn-primary btn-sm" onclick="app.registerBiddingProjectFromG2B('${item.announcementNo}');" style="background-color:#8b5cf6; border-color:#8b5cf6;"><i data-lucide="plus" style="width:14px; height:14px; margin-right:4px;"></i> 검토 프로젝트 등록</button>`;
+        const actionBtn = !hasValidNo
+            ? `<button class="btn btn-outline btn-sm" disabled style="opacity:0.5; cursor:not-allowed;">등록 불가</button>`
+            : (isRegistered
+                ? `<button class="btn btn-outline btn-sm" disabled style="opacity:0.6; cursor:not-allowed;"><i data-lucide="check" style="width:14px; height:14px; margin-right:4px;"></i> 검토 등록 완료</button>`
+                : `<button class="btn btn-primary btn-sm" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}');" style="background-color:#8b5cf6; border-color:#8b5cf6;"><i data-lucide="plus" style="width:14px; height:14px; margin-right:4px;"></i> 검토 프로젝트 등록</button>`
+            );
 
         const budgetStr = item.budget ? item.budget.toLocaleString() + ' 원' : '-';
         const presmptStr = item.presmptPrce ? item.presmptPrce.toLocaleString() + ' 원' : '-';
-        const titleStr = item.title || item.name || `사전규격 ${item.announcementNo}`;
+        const titleStr = (item.name && item.name !== '-') ? item.name : `사전규격 ${item.announcementNo}`;
+        const ofclName = raw.ofclNm || '-';
+        const ofclTel = raw.ofclTelNo || '-';
+        const directFileUrl = item.attachmentUrl || raw.specDocFileUrl1 || '';
+        const downloadBtnHtml = directFileUrl
+            ? `<a href="${this.escapeHtml(directFileUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm" style="display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; font-weight: 700;">
+                   <i data-lucide="download" style="width: 15px; height: 15px;"></i> 사전규격서 원본파일 다운로드
+               </a>`
+            : `<button type="button" class="btn btn-outline-primary btn-sm" onclick="app.downloadG2BAttachment('${safeNoJs}', '001', '${safeNoJs}_01', '${jsEsc(titleStr + '_사전규격서.hwp')}')" style="display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; font-weight: 700;">
+                   <i data-lucide="download" style="width: 15px; height: 15px;"></i> 사전규격서 원본파일 다운로드 (.hwp)
+               </button>`;
 
         container.innerHTML = `
             <!-- Top Navigation & Action Controls -->
@@ -11558,7 +11807,7 @@ renderTodayTasksRoleBased(todayStr) {
                     <strong style="color: #8b5cf6;">사전규격 상세 정보</strong>
                 </div>
                 <div style="display: flex; gap: 10px;">
-                    <a href="${item.url || '#'}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color:#8b5cf6; border-color:#8b5cf6;">
+                    <a href="${this.escapeHtml(item.url || '#')}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color:#8b5cf6; border-color:#8b5cf6;">
                         <i data-lucide="external-link" style="width: 14px; height: 14px;"></i> 나라장터 사전규격 원문보기 (새 탭)
                     </a>
                     ${actionBtn}
@@ -11569,15 +11818,15 @@ renderTodayTasksRoleBased(todayStr) {
             <div class="dashboard-card" style="padding: 24px; margin-bottom: 20px;">
                 <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
                     ${typeBadge}
-                    <span style="font-family: monospace; font-size: 14px; font-weight: 700; color: var(--text-muted);">사전규격등록번호: ${item.announcementNo}</span>
-                    <span class="chip" style="font-size: 11px; background: var(--bg-hover-item);">${item.businessType || '용역'}</span>
+                    <span style="font-family: monospace; font-size: 14px; font-weight: 700; color: var(--text-muted);">사전규격등록번호: ${this.escapeHtml(item.announcementNo)}</span>
+                    <span class="chip" style="font-size: 11px; background: var(--bg-hover-item);">${this.escapeHtml(item.businessType || '용역')}</span>
                 </div>
                 <h1 style="font-size: 22px; font-weight: 800; color: var(--text-main); line-height: 1.4; margin: 0 0 16px 0;">${this.escapeHtml(titleStr)}</h1>
                 <div style="display: flex; gap: 24px; font-size: 13px; color: var(--text-muted); flex-wrap: wrap;">
-                    <div><i data-lucide="building" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--primary);"></i> 수요기관: <strong style="color:var(--text-main);">${this.escapeHtml(item.customer || item.organization || '-')}</strong></div>
+                    <div><i data-lucide="building" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--primary);"></i> 수요기관: <strong style="color:var(--text-main);">${this.escapeHtml(item.customer)}</strong></div>
                     <div><i data-lucide="coins" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--success);"></i> 배정예산액: <strong style="color:var(--success);">${budgetStr}</strong></div>
-                    <div><i data-lucide="calendar" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--info);"></i> 공개일자: <span style="color:var(--text-main);">${item.registeredAt || item.publishDate || '-'}</span></div>
-                    <div><i data-lucide="clock" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--danger);"></i> 의견마감일: <strong style="color:var(--danger);">${item.deadline || item.endDate || '-'}</strong></div>
+                    <div><i data-lucide="calendar" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--info);"></i> 공개일자: <span style="color:var(--text-main);">${this.escapeHtml(item.publishDate)}</span></div>
+                    <div><i data-lucide="clock" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--danger);"></i> 의견마감일: <strong style="color:var(--danger);">${this.escapeHtml(item.endDate)}</strong></div>
                 </div>
             </div>
 
@@ -11589,10 +11838,11 @@ renderTodayTasksRoleBased(todayStr) {
                         <i data-lucide="file-check" style="width: 16px; height: 16px;"></i> 사전규격 및 수요기관 정보
                     </h3>
                     <div style="font-size: 14px; display: grid; gap: 12px; line-height: 1.6;">
-                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">사전규격등록번호:</span> <strong style="font-family: monospace; color: var(--text-main);">${item.announcementNo}</strong></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">사전규격등록번호:</span> <strong style="font-family: monospace; color: var(--text-main);">${this.escapeHtml(item.announcementNo)}</strong></div>
                         <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">품명 / 사업명:</span> <span style="color: var(--text-main); font-weight:600;">${this.escapeHtml(titleStr)}</span></div>
-                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">수요기관명:</span> <strong style="color: var(--text-main);">${this.escapeHtml(item.customer || item.organization || '-')}</strong></div>
-                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">업무구분:</span> <span>${item.businessType || '용역'}</span></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">수요기관명:</span> <strong style="color: var(--text-main);">${this.escapeHtml(item.customer)}</strong></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">담당자 / 연락처:</span> <span>${this.escapeHtml(ofclName)} (${this.escapeHtml(ofclTel)})</span></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">업무구분:</span> <span>${this.escapeHtml(item.businessType || '용역')}</span></div>
                     </div>
                 </div>
 
@@ -11604,8 +11854,8 @@ renderTodayTasksRoleBased(todayStr) {
                     <div style="font-size: 14px; display: grid; gap: 12px; line-height: 1.6;">
                         <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">배정예산액:</span> <strong style="color: var(--success); font-size: 15px;">${budgetStr}</strong></div>
                         <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">추정가격:</span> <span>${presmptStr}</span></div>
-                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">사전규격 공개일:</span> <span>${item.registeredAt || item.publishDate || '-'}</span></div>
-                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">의견등록 마감일시:</span> <strong style="color: var(--danger);">${item.deadline || item.endDate || '-'}</strong></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">사전규격 공개일:</span> <span>${this.escapeHtml(raw.rgstDt || item.publishDate)}</span></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">의견등록 마감일시:</span> <strong style="color: var(--danger);">${this.escapeHtml(raw.opninRgstClseDt || item.endDate)}</strong></div>
                     </div>
                 </div>
             </div>
@@ -11620,10 +11870,8 @@ renderTodayTasksRoleBased(todayStr) {
                         발주기관에서 등록한 사전규격서 및 과업지시서 첨부파일 원본을 다운로드할 수 있습니다.
                     </p>
                     <div style="display: flex; flex-direction: column; gap: 10px;">
-                        <button type="button" class="btn btn-outline-primary btn-sm" onclick="app.downloadG2BAttachment('${item.announcementNo}', '001', '${item.announcementNo}_01', '${this.escapeHtml(titleStr + '_사전규격서.hwp')}')" style="display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; font-weight: 700;">
-                            <i data-lucide="download" style="width: 15px; height: 15px;"></i> 사전규격서 원본파일 다운로드 (.hwp)
-                        </button>
-                        <a href="${item.url || '#'}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm" style="display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; font-weight: 700;">
+                        ${downloadBtnHtml}
+                        <a href="${this.escapeHtml(item.url || '#')}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm" style="display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; font-weight: 700;">
                             <i data-lucide="external-link" style="width: 15px; height: 15px;"></i> 나라장터 원문보기 다운로드
                         </a>
                     </div>
@@ -11636,7 +11884,7 @@ renderTodayTasksRoleBased(todayStr) {
                     <div style="font-size: 14px; display: grid; gap: 12px; line-height: 1.6;">
                         <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">의견 수렴 현황:</span> <span style="color: var(--text-main); font-weight: 600;">의견 등록 가능 (나라장터 세션 필요)</span></div>
                         <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">내부 검토 상태:</span> <strong style="color: var(--primary);">${isRegistered ? '검토 프로젝트 등록 완료' : '미등록 (사전검토 진행)'}</strong></div>
-                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">담당 PM:</span> <span>${linkedProject?.manager || '미배정'}</span></div>
+                        <div><span style="color: var(--text-muted); width: 120px; display: inline-block;">담당 PM:</span> <span>${this.escapeHtml(linkedProject?.manager || '미배정')}</span></div>
                     </div>
                 </div>
             </div>
@@ -11676,8 +11924,11 @@ renderTodayTasksRoleBased(todayStr) {
                 });
                 const data = await res.json();
                 if (data && data.announcements && data.announcements.length > 0) {
-                    ann = data.announcements.find(a => a.announcementNo === bidNtceNo) || data.announcements[0];
-                    this.g2bAnnouncementsMap[bidNtceNo] = ann;
+                    const normalized = data.announcements.map(a => this.normalizeG2BAnnouncement(a, 'bid'));
+                    ann = normalized.find(a => a.announcementNo === bidNtceNo) || normalized[0];
+                    if (ann && ann.announcementNo !== '-') {
+                        this.g2bAnnouncementsMap[ann.announcementNo] = ann;
+                    }
                 }
             } catch (e) {
                 console.warn('[G2B Detail Re-fetch Error]:', e);
@@ -11696,9 +11947,12 @@ renderTodayTasksRoleBased(todayStr) {
                 endDate: '-',
                 budget: 0,
                 announcementType: 'bid',
-                url: '#'
+                url: `https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=${encodeURIComponent(bidNtceNo)}&bidPbancOrd=${encodeURIComponent(bidNtceOrd || '000')}`,
+                raw: {}
             };
         }
+
+        ann = this.normalizeG2BAnnouncement(ann, 'bid');
 
         // 4. Render into #g2b-detail-container
         this.renderG2BDetailPageHtml(ann);
@@ -11758,39 +12012,67 @@ renderTodayTasksRoleBased(todayStr) {
         }
     }
 
-    renderG2BDetailPageHtml(ann) {
+    renderG2BDetailPageHtml(rawAnn) {
         const container = document.getElementById('g2b-detail-container');
         if (!container) return;
 
-        const raw = ann.rawItem || {};
-        const isRegistered = this.state.projects.some(p =>
+        const ann = this.normalizeG2BAnnouncement(rawAnn, 'bid');
+        const raw = ann.raw || ann.rawItem || {};
+        const hasValidNo = ann.announcementNo && ann.announcementNo !== '-';
+        const jsEsc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const safeNoJs = jsEsc(ann.announcementNo);
+
+        const isRegistered = hasValidNo && this.state.projects.some(p =>
             p.projectCode === ann.announcementNo ||
             p.bidNumber === ann.announcementNo ||
             p.sourceReferenceNo === ann.announcementNo
         );
 
-        const linkedProject = this.state.projects.find(p =>
+        const linkedProject = hasValidNo ? this.state.projects.find(p =>
             p.projectCode === ann.announcementNo ||
             p.bidNumber === ann.announcementNo ||
             p.sourceReferenceNo === ann.announcementNo
-        );
+        ) : null;
 
-        const isPre = ann.announcementType === 'pre';
+        const isPre = ann.announcementType === 'pre' || ann.sourceType === 'PRE_SPEC';
         const typeBadge = isPre
             ? `<span class="chip badge-cat" style="background-color: var(--primary-light); color: #8b5cf6; border-color: rgba(139, 92, 246, 0.2); font-weight: 700;">사전규격</span>`
             : `<span class="chip badge-cat" style="background-color: var(--info-glow); color: var(--info); border-color: rgba(6, 182, 212, 0.2); font-weight: 700;">본공고</span>`;
 
-        const actionBtn = isRegistered
-            ? `<button class="btn btn-outline btn-sm" disabled style="opacity:0.6; cursor:not-allowed;"><i data-lucide="check" style="width:14px; height:14px; margin-right:4px;"></i> 등록 완료</button>`
-            : (isPre
-                ? `<button class="btn btn-primary btn-sm" onclick="app.registerBiddingProjectFromG2B('${ann.announcementNo}');" style="background-color:#8b5cf6; border-color:#8b5cf6;"><i data-lucide="plus" style="width:14px; height:14px; margin-right:4px;"></i> 검토 프로젝트 등록</button>`
-                : `<button class="btn btn-primary btn-sm" onclick="app.registerBiddingProjectFromG2B('${ann.announcementNo}');"><i data-lucide="plus" style="width:14px; height:14px; margin-right:4px;"></i> 입찰 프로젝트 등록</button>`
+        const actionBtn = !hasValidNo
+            ? `<button class="btn btn-outline btn-sm" disabled style="opacity:0.5; cursor:not-allowed;">등록 불가</button>`
+            : (isRegistered
+                ? `<button class="btn btn-outline btn-sm" disabled style="opacity:0.6; cursor:not-allowed;"><i data-lucide="check" style="width:14px; height:14px; margin-right:4px;"></i> 등록 완료</button>`
+                : (isPre
+                    ? `<button class="btn btn-primary btn-sm" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}');" style="background-color:#8b5cf6; border-color:#8b5cf6;"><i data-lucide="plus" style="width:14px; height:14px; margin-right:4px;"></i> 검토 프로젝트 등록</button>`
+                    : `<button class="btn btn-primary btn-sm" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}');"><i data-lucide="plus" style="width:14px; height:14px; margin-right:4px;"></i> 입찰 프로젝트 등록</button>`
+                )
             );
 
         const budgetStr = ann.budget ? ann.budget.toLocaleString() + ' 원' : '-';
         const presmptStr = ann.presmptPrce ? ann.presmptPrce.toLocaleString() + ' 원' : '-';
         const asignStr = ann.asignBdgtAmt ? ann.asignBdgtAmt.toLocaleString() + ' 원' : budgetStr;
         const baseStr = raw.baseAmt ? Number(raw.baseAmt).toLocaleString() + ' 원' : '-';
+        const chargerName = raw.ntceInsttOfclNm || raw.dminsttChargerNm || raw.ntceInsttChargerNm || raw.chargerNm || '-';
+        const chargerTel = raw.ntceInsttOfclTelNo || raw.chargerTelNo || '-';
+        const contractMethod = ann.cntrctCnclsMthdNm || raw.cntrctCnclsMthdNm || '-';
+        const awardMethod = raw.sucsfbidMthdNm || raw.sucsfclDcsnMthdNm || '-';
+        const jointMethod = raw.cmmnSpldmdMethdNm || raw.cmmnSplyCntrctMthdNm || '공고문 참조';
+        const bidBeginStr = ann.bidBeginDt || raw.bidBeginDt || ann.publishDate || '-';
+        const bidClseStr = ann.bidClseDt || raw.bidClseDt || ann.endDate || '-';
+        const opengStr = ann.opengDt || raw.opengDt || '-';
+        const docUrl1 = raw.ntceSpecDocUrl1 || raw.stdNtceDocUrl || ann.attachmentUrl || '';
+        const docUrl2 = raw.ntceSpecDocUrl2 || '';
+        const docName1 = raw.ntceSpecFileNm1 || `${ann.name !== '-' ? ann.name : ann.announcementNo}_제안요청서.hwp`;
+        const docName2 = raw.ntceSpecFileNm2 || `${ann.name !== '-' ? ann.name : ann.announcementNo}_과업지시서.pdf`;
+
+        const doc1Btn = docUrl1
+            ? `<a href="${this.escapeHtml(docUrl1)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-xs" style="font-weight: 700; padding: 6px 12px;"><i data-lucide="download" style="width: 13px; height: 13px; margin-right: 4px;"></i> 다운로드</a>`
+            : `<button type="button" class="btn btn-primary btn-xs" onclick="app.downloadG2BAttachment('${safeNoJs}', '001', '${safeNoJs}_01', '${jsEsc(docName1)}')" style="font-weight: 700; padding: 6px 12px;"><i data-lucide="download" style="width: 13px; height: 13px; margin-right: 4px;"></i> 다운로드</button>`;
+
+        const doc2Btn = docUrl2
+            ? `<a href="${this.escapeHtml(docUrl2)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-xs" style="font-weight: 700; padding: 6px 12px;"><i data-lucide="download" style="width: 13px; height: 13px; margin-right: 4px;"></i> 다운로드</a>`
+            : `<button type="button" class="btn btn-primary btn-xs" onclick="app.downloadG2BAttachment('${safeNoJs}', '002', '${safeNoJs}_02', '${jsEsc(docName2)}')" style="font-weight: 700; padding: 6px 12px;"><i data-lucide="download" style="width: 13px; height: 13px; margin-right: 4px;"></i> 다운로드</button>`;
 
         container.innerHTML = `
             <!-- Top Navigation & Action Controls -->
@@ -11805,7 +12087,7 @@ renderTodayTasksRoleBased(todayStr) {
                     <strong style="color: var(--primary);">입찰공고 상세 정보</strong>
                 </div>
                 <div style="display: flex; gap: 10px;">
-                    <a href="${ann.url || '#'}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 700;">
+                    <a href="${this.escapeHtml(ann.url || '#')}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 700;">
                         <i data-lucide="external-link" style="width: 14px; height: 14px;"></i> 나라장터 원문 보기 (새 탭)
                     </a>
                     ${actionBtn}
@@ -11816,14 +12098,14 @@ renderTodayTasksRoleBased(todayStr) {
             <div class="dashboard-card" style="padding: 24px; margin-bottom: 20px;">
                 <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
                     ${typeBadge}
-                    <span style="font-family: monospace; font-size: 14px; font-weight: 700; color: var(--text-muted);">공고번호: ${ann.announcementNo} (차수: ${ann.announcementOrd || '001'})</span>
+                    <span style="font-family: monospace; font-size: 14px; font-weight: 700; color: var(--text-muted);">공고번호: ${this.escapeHtml(ann.announcementNo)} (차수: ${this.escapeHtml(ann.announcementOrd || '000')})</span>
                 </div>
                 <h1 style="font-size: 22px; font-weight: 800; color: var(--text-main); line-height: 1.4; margin: 0 0 16px 0;">${this.escapeHtml(ann.name)}</h1>
                 <div style="display: flex; gap: 24px; font-size: 13px; color: var(--text-muted); flex-wrap: wrap;">
-                    <div><i data-lucide="building" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--primary);"></i> 수요기관: <strong style="color:var(--text-main);">${this.escapeHtml(ann.customer || '-')}</strong></div>
+                    <div><i data-lucide="building" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--primary);"></i> 수요기관: <strong style="color:var(--text-main);">${this.escapeHtml(ann.customer)}</strong></div>
                     <div><i data-lucide="coins" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--success);"></i> 배정예산: <strong style="color:var(--success);">${asignStr}</strong></div>
-                    <div><i data-lucide="calendar" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--info);"></i> 공고일: <span style="color:var(--text-main);">${ann.publishDate || '-'}</span></div>
-                    <div><i data-lucide="clock" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--danger);"></i> 마감일: <strong style="color:var(--danger);">${ann.endDate || '-'}</strong></div>
+                    <div><i data-lucide="calendar" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--info);"></i> 공고일: <span style="color:var(--text-main);">${this.escapeHtml(ann.publishDate)}</span></div>
+                    <div><i data-lucide="clock" style="width:14px; height:14px; margin-right:4px; vertical-align:middle; color:var(--danger);"></i> 마감일: <strong style="color:var(--danger);">${this.escapeHtml(ann.endDate)}</strong></div>
                 </div>
             </div>
 
@@ -11835,10 +12117,10 @@ renderTodayTasksRoleBased(todayStr) {
                         <i data-lucide="building-2" style="width: 16px; height: 16px;"></i> 수요기관 및 공고기관 정보
                     </h3>
                     <div style="font-size: 14px; display: grid; gap: 12px; line-height: 1.6;">
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">수요기관명:</span> <strong style="color: var(--text-main);">${this.escapeHtml(ann.customer || '-')}</strong></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">공고기관명:</span> <span style="color: var(--text-main);">${this.escapeHtml(ann.ntceInsttNm || ann.customer || '-')}</span></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">담당부서/담당자:</span> <span style="color: var(--text-main);">${this.escapeHtml(raw.dminsttChargerNm || raw.ntceInsttChargerNm || raw.chargerNm || '-')} (${raw.chargerTelNo || '-'})</span></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">공고종류/유형:</span> <span>${isPre ? '사전규격 (용역)' : '본공고 (용역)'}</span></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">수요기관명:</span> <strong style="color: var(--text-main);">${this.escapeHtml(ann.customer)}</strong></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">공고기관명:</span> <span style="color: var(--text-main);">${this.escapeHtml(ann.ntceInsttNm || ann.customer)}</span></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">담당부서/담당자:</span> <span style="color: var(--text-main);">${this.escapeHtml(chargerName)} (${this.escapeHtml(chargerTel)})</span></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">공고종류/유형:</span> <span>${isPre ? '사전규격' : '본공고'} (${this.escapeHtml(ann.businessType || '용역')})</span></div>
                     </div>
                 </div>
 
@@ -11851,8 +12133,8 @@ renderTodayTasksRoleBased(todayStr) {
                         <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">배정예산:</span> <strong style="color: var(--success); font-size: 15px;">${asignStr}</strong></div>
                         <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">추정가격:</span> <span>${presmptStr}</span></div>
                         <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">기초금액:</span> <span>${baseStr}</span></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">계약체결방법:</span> <span style="color: var(--text-main); font-weight: 600;">${ann.cntrctCnclsMthdNm || '협상에 의한 계약'}</span></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">낙찰자결정방법:</span> <span>${raw.sucsfclDcsnMthdNm || '협상에 의한 낙찰제'}</span></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">계약체결방법:</span> <span style="color: var(--text-main); font-weight: 600;">${this.escapeHtml(contractMethod)}</span></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">낙찰자결정방법:</span> <span>${this.escapeHtml(awardMethod)}</span></div>
                     </div>
                 </div>
             </div>
@@ -11865,16 +12147,16 @@ renderTodayTasksRoleBased(todayStr) {
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; font-size: 14px;">
                     <div style="background: var(--bg-hover-item); padding: 12px 16px; border-radius: 8px; border: 1px solid var(--bg-card-border);">
                         <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 4px;">입찰 시작일시</div>
-                        <strong style="font-size: 14px; color: var(--text-main);">${ann.bidBeginDt || ann.publishDate || '-'}</strong>
+                        <strong style="font-size: 14px; color: var(--text-main);">${this.escapeHtml(bidBeginStr)}</strong>
                     </div>
                     <div style="background: var(--bg-hover-item); padding: 12px 16px; border-radius: 8px; border: 1px solid var(--bg-card-border);">
                         <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 4px;">제출 마감일시</div>
-                        <strong style="font-size: 14px; color: var(--danger);">${ann.endDate || ann.bidClseDt || '-'}</strong>
+                        <strong style="font-size: 14px; color: var(--danger);">${this.escapeHtml(bidClseStr)}</strong>
                     </div>
                     <div style="background: var(--bg-hover-item); padding: 12px 16px; border-radius: 8px; border: 1px solid var(--bg-card-border);">
                         <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 4px;">개찰일시 및 장소</div>
-                        <strong style="font-size: 14px; color: var(--info);">${ann.opengDt || '-'}</strong>
-                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">(${raw.opengPlce || '국가종합전자조달시스템'})</div>
+                        <strong style="font-size: 14px; color: var(--info);">${this.escapeHtml(opengStr)}</strong>
+                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">(${this.escapeHtml(raw.opengPlce || '국가종합전자조달시스템')})</div>
                     </div>
                 </div>
             </div>
@@ -11888,8 +12170,8 @@ renderTodayTasksRoleBased(todayStr) {
                     </h3>
                     <div style="font-size: 14px; display: grid; gap: 12px; line-height: 1.6;">
                         <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">참가자격:</span> <span>${raw.bidPrtcptLmtYn === 'Y' ? '입찰 참가자격 제한 있음' : '일반 경쟁 참가자격'}</span></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">업종·지역 제한:</span> <span>${raw.lmtRgnNm || '전국 (지역제한 없음)'}</span></div>
-                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">공동수급 조건:</span> <strong style="color: var(--text-main);">${raw.cmmnSplyCntrctMthdNm || '공동이행 / 분담이행 가능'}</strong></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">업종·지역 제한:</span> <span>${this.escapeHtml(raw.rgnLmtBidLocplcJdgmBssNm || raw.lmtRgnNm || '전국 (지역제한 없음)')}</span></div>
+                        <div><span style="color: var(--text-muted); width: 110px; display: inline-block;">공동수급 조건:</span> <strong style="color: var(--text-main);">${this.escapeHtml(jointMethod)}</strong></div>
                     </div>
                 </div>
 
@@ -11902,40 +12184,36 @@ renderTodayTasksRoleBased(todayStr) {
                         <span class="chip" style="font-size: 11px;">첨부문서</span>
                     </h3>
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;">
-                        나라장터 POST 엔드포인트(<code>/fs/fsc/fsca/fileUpload.do</code>)를 통해 개별 첨부파일을 직접 다운로드할 수 있습니다.
+                        나라장터 첨부문서 링크 또는 POST 엔드포인트를 통해 개별 첨부파일을 다운로드할 수 있습니다.
                         <br><span style="color: var(--warning);">※ cross-site 세션/쿠키 정책 제한 시 [원문보기] 버튼을 이용하세요.</span>
                     </p>
                     <div style="display: flex; flex-direction: column; gap: 10px;" id="g2b-attachments-list">
                         <div style="display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; background: var(--bg-hover-item); border: 1px solid var(--bg-card-border); border-radius: 8px; flex-wrap: wrap; gap: 10px;">
                             <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 240px;">
-                                <span class="chip" style="background:#8b5cf6; color:#fff; font-size:11px; font-weight:800;">HWP</span>
+                                <span class="chip" style="background:#8b5cf6; color:#fff; font-size:11px; font-weight:800;">DOC1</span>
                                 <div style="display: flex; flex-direction: column;">
-                                    <strong style="font-size: 13.5px; color: var(--text-main); word-break: break-all;">${this.escapeHtml(raw.ntceSpecFileNm1 || ann.name + '_제안요청서.hwp')}</strong>
-                                    <span style="font-size: 11px; color: var(--text-muted);">제안요청서 (RFP) / 규격서 | 70.1 KB</span>
+                                    <strong style="font-size: 13.5px; color: var(--text-main); word-break: break-all;">${this.escapeHtml(docName1)}</strong>
+                                    <span style="font-size: 11px; color: var(--text-muted);">제안요청서 (RFP) / 규격서</span>
                                 </div>
                             </div>
                             <div style="display: flex; align-items: center; gap: 8px;">
-                                <button type="button" class="btn btn-primary btn-xs" onclick="app.downloadG2BAttachment('${ann.announcementNo}', '001', '${ann.announcementNo}_01', '${this.escapeHtml(raw.ntceSpecFileNm1 || ann.name + '_제안요청서.hwp')}')" style="font-weight: 700; padding: 6px 12px;">
-                                    <i data-lucide="download" style="width: 13px; height: 13px; margin-right: 4px;"></i> 다운로드
-                                </button>
-                                <a href="${ann.url || '#'}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-xs" style="font-weight: 600; padding: 6px 10px;" title="나라장터 원문보기">
+                                ${doc1Btn}
+                                <a href="${this.escapeHtml(ann.url || '#')}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-xs" style="font-weight: 600; padding: 6px 10px;" title="나라장터 원문보기">
                                     <i data-lucide="external-link" style="width: 12px; height: 12px;"></i> 원문보기
                                 </a>
                             </div>
                         </div>
                         <div style="display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; background: var(--bg-hover-item); border: 1px solid var(--bg-card-border); border-radius: 8px; flex-wrap: wrap; gap: 10px;">
                             <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 240px;">
-                                <span class="chip" style="background:#ef4444; color:#fff; font-size:11px; font-weight:800;">PDF</span>
+                                <span class="chip" style="background:#ef4444; color:#fff; font-size:11px; font-weight:800;">DOC2</span>
                                 <div style="display: flex; flex-direction: column;">
-                                    <strong style="font-size: 13.5px; color: var(--text-main); word-break: break-all;">${this.escapeHtml(raw.ntceSpecFileNm2 || ann.name + '_과업지시서.pdf')}</strong>
-                                    <span style="font-size: 11px; color: var(--text-muted);">과업지시서 / 세부사양서 | 1.2 MB</span>
+                                    <strong style="font-size: 13.5px; color: var(--text-main); word-break: break-all;">${this.escapeHtml(docName2)}</strong>
+                                    <span style="font-size: 11px; color: var(--text-muted);">과업지시서 / 세부사양서</span>
                                 </div>
                             </div>
                             <div style="display: flex; align-items: center; gap: 8px;">
-                                <button type="button" class="btn btn-primary btn-xs" onclick="app.downloadG2BAttachment('${ann.announcementNo}', '002', '${ann.announcementNo}_02', '${this.escapeHtml(raw.ntceSpecFileNm2 || ann.name + '_과업지시서.pdf')}')" style="font-weight: 700; padding: 6px 12px;">
-                                    <i data-lucide="download" style="width: 13px; height: 13px; margin-right: 4px;"></i> 다운로드
-                                </button>
-                                <a href="${ann.url || '#'}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-xs" style="font-weight: 600; padding: 6px 10px;" title="나라장터 원문보기">
+                                ${doc2Btn}
+                                <a href="${this.escapeHtml(ann.url || '#')}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-xs" style="font-weight: 600; padding: 6px 10px;" title="나라장터 원문보기">
                                     <i data-lucide="external-link" style="width: 12px; height: 12px;"></i> 원문보기
                                 </a>
                             </div>
@@ -11951,7 +12229,7 @@ renderTodayTasksRoleBased(todayStr) {
                 </h3>
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; font-size: 14px;">
                     <div><span style="color: var(--text-muted);">내부 검토 상태:</span> <strong style="color: var(--text-main);">${isRegistered ? '입찰 프로젝트 등록 완료' : '미등록 (검토 가능)'}</strong></div>
-                    <div><span style="color: var(--text-muted);">담당 PM:</span> <strong style="color: var(--primary);">${linkedProject?.manager || linkedProject?.pmName || 'PM 미배정'}</strong></div>
+                    <div><span style="color: var(--text-muted);">담당 PM:</span> <strong style="color: var(--primary);">${this.escapeHtml(linkedProject?.manager || linkedProject?.pmName || 'PM 미배정')}</strong></div>
                     <div><span style="color: var(--text-muted);">예상 수주확률:</span> <strong style="color: var(--success);">${linkedProject?.winProbability || 65}%</strong></div>
                     <div><span style="color: var(--text-muted);">예상 당사 계약금액:</span> <strong style="color: var(--primary);">${linkedProject?.companyExpectedAmount ? linkedProject.companyExpectedAmount.toLocaleString() + ' 원' : '-'}</strong></div>
                 </div>
@@ -11971,7 +12249,7 @@ renderTodayTasksRoleBased(todayStr) {
         const tbody = document.getElementById('g2b-view-announcements-tbody');
         if (!tbody) return;
 
-        const filtered = this.state.g2bFilteredItems || [];
+        const filtered = (this.state.g2bFilteredItems || []).map(a => this.normalizeG2BAnnouncement(a));
 
         tbody.innerHTML = '';
         if (filtered.length === 0) {
@@ -11988,9 +12266,10 @@ renderTodayTasksRoleBased(todayStr) {
         const pageAnnouncements = filtered.slice(startIdx, startIdx + 10);
 
         const isValidDate = (d) => d instanceof Date && !isNaN(d.getTime());
+        const jsEsc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
         pageAnnouncements.forEach(ann => {
-            const end = ann.endDate ? new Date(ann.endDate) : null;
+            const end = (ann.endDate && ann.endDate !== '-') ? new Date(ann.endDate) : null;
 
             let dDayText = '-';
             let dDayClass = 'dday-normal';
@@ -12015,45 +12294,60 @@ renderTodayTasksRoleBased(todayStr) {
                 dDayClass = 'dday-normal';
             }
 
+            const hasValidNo = ann.announcementNo && ann.announcementNo !== '-';
             // Check if already registered (using announcementNo)
-            const isRegistered = this.state.projects.some(p =>
+            const isRegistered = hasValidNo && this.state.projects.some(p =>
                 p.projectCode === ann.announcementNo ||
                 p.bidNumber === ann.announcementNo ||
                 p.sourceReferenceNo === ann.announcementNo
             );
 
-            const typeBadge = ann.announcementType === 'pre'
+            const isPre = ann.announcementType === 'pre' || ann.sourceType === 'PRE_SPEC';
+            const typeBadge = isPre
                 ? `<span class="chip badge-cat" style="background-color: var(--primary-light); color: #8b5cf6; border-color: rgba(139, 92, 246, 0.2);">사전규격</span>`
                 : `<span class="chip badge-cat" style="background-color: var(--info-glow); color: var(--info); border-color: rgba(6, 182, 212, 0.2);">본공고</span>`;
 
-            const actionBtn = isRegistered
-                ? `<button class="btn btn-xs btn-outline" disabled style="opacity:0.6; cursor:not-allowed;"><i data-lucide="check" style="width:11px; height:11px; margin-right:4px;"></i> 등록 완료</button>`
-                : (ann.announcementType === 'pre'
-                    ? `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${ann.announcementNo}')" style="background-color:#8b5cf6; border-color:#8b5cf6;"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i> 검토 등록</button>`
-                    : `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${ann.announcementNo}')"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i> 입찰 등록</button>`
+            const safeNoJs = jsEsc(ann.announcementNo);
+            const safeOrdJs = jsEsc(ann.announcementOrd || '000');
+
+            const actionBtn = !hasValidNo
+                ? `<button class="btn btn-xs btn-outline" disabled style="opacity:0.5; cursor:not-allowed;">등록 불가</button>`
+                : (isRegistered
+                    ? `<button class="btn btn-xs btn-outline" disabled style="opacity:0.6; cursor:not-allowed;"><i data-lucide="check" style="width:11px; height:11px; margin-right:4px;"></i> 등록 완료</button>`
+                    : (isPre
+                        ? `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}')" style="background-color:#8b5cf6; border-color:#8b5cf6;"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i> 검토 등록</button>`
+                        : `<button class="btn btn-xs btn-primary" onclick="app.registerBiddingProjectFromG2B('${safeNoJs}')"><i data-lucide="plus" style="width:11px; height:11px; margin-right:4px;"></i> 입찰 등록</button>`
+                    )
                 );
+
+            const hasValidUrl = ann.url && ann.url !== '#';
+            const originalLinkHtml = hasValidUrl
+                ? `<a href="${this.escapeHtml(ann.url)}" target="_blank" rel="noopener noreferrer" class="g2b-original-link-btn"><i data-lucide="external-link" style="width:12px; height:12px;"></i> 원문보기</a>`
+                : `<span class="g2b-original-link-btn" style="opacity:0.45; cursor:not-allowed;">링크없음</span>`;
+
+            const detailOnclick = isPre
+                ? `app.openG2BPreSpecificationDetailPage('${safeNoJs}')`
+                : `app.openG2BAnnouncementDetailPage('${safeNoJs}', '${safeOrdJs}')`;
 
             const tr = document.createElement('tr');
             tr.style.height = '62px'; // 행 고정 높이 60~64px 적용
             tr.innerHTML = `
                 <td class="text-center g2b-nowrap-cell">${typeBadge}</td>
-                <td class="font-bold text-xs g2b-nowrap-cell" style="font-family: monospace; font-size: 13px;">${ann.announcementNo}</td>
+                <td class="font-bold text-xs g2b-nowrap-cell" style="font-family: monospace; font-size: 13px;">${this.escapeHtml(ann.announcementNo)}</td>
                 <td style="vertical-align: middle;">
-                    <button type="button" class="g2b-title-clamp g2b-notice-title-link" data-bid-notice-no="${ann.announcementNo}" data-bid-notice-ord="${ann.announcementOrd || '001'}" title="${ann.name}" onclick="${ann.announcementType === 'pre' || ann.sourceType === 'PRE_SPEC' ? `app.openG2BPreSpecificationDetailPage('${ann.announcementNo}')` : `app.openG2BAnnouncementDetailPage('${ann.announcementNo}', '${ann.announcementOrd || '001'}')`}">${ann.name}</button>
+                    <button type="button" class="g2b-title-clamp g2b-notice-title-link" data-bid-notice-no="${this.escapeHtml(ann.announcementNo)}" data-bid-notice-ord="${this.escapeHtml(ann.announcementOrd || '000')}" title="${this.escapeHtml(ann.name)}" onclick="${detailOnclick}">${this.escapeHtml(ann.name)}</button>
                 </td>
-                <td class="g2b-customer-cell" style="vertical-align: middle;">${ann.customer}</td>
-                <td class="text-center text-muted g2b-nowrap-cell">${ann.publishDate}</td>
+                <td class="g2b-customer-cell" style="vertical-align: middle;">${this.escapeHtml(ann.customer)}</td>
+                <td class="text-center text-muted g2b-nowrap-cell">${this.escapeHtml(ann.publishDate)}</td>
                 <td class="font-bold g2b-nowrap-cell">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                        <span>${ann.endDate || '-'}</span>
+                        <span>${this.escapeHtml(ann.endDate)}</span>
                         <span class="d-day-badge ${dDayClass}">${dDayText}</span>
                     </div>
                 </td>
                 <td class="font-bold text-success text-right g2b-nowrap-cell">${ann.budget ? ann.budget.toLocaleString() + ' 원' : '-'}</td>
                 <td class="text-center g2b-nowrap-cell">
-                    <a href="${ann.url}" target="_blank" rel="noopener noreferrer" class="g2b-original-link-btn">
-                        <i data-lucide="external-link" style="width:12px; height:12px;"></i> 원문보기
-                    </a>
+                    ${originalLinkHtml}
                 </td>
                 <td class="text-center g2b-nowrap-cell">
                     ${actionBtn}
@@ -12145,8 +12439,8 @@ renderTodayTasksRoleBased(todayStr) {
         this.state.g2bSearchKeyword = searchKeyword;
         const sortVal = sortSelect ? sortSelect.value : 'endDateAsc';
 
-        // 1. 원본 캐시 데이터에서 필터링 수행
-        let filtered = [...(this.state.g2bOriginalItems || [])];
+        // 1. 원본 캐시 데이터에서 정규화 및 필터링 수행
+        let filtered = (this.state.g2bOriginalItems || []).map(item => this.normalizeG2BAnnouncement(item));
 
         if (searchKeyword) {
             filtered = filtered.filter(item => {
@@ -12157,17 +12451,22 @@ renderTodayTasksRoleBased(todayStr) {
             });
         }
 
-        // 2. 정렬 옵션 적용
+        // 2. 정렬 옵션 적용 (날짜 미정 '-' 안전 처리)
+        const toDateTs = (val, fallbackTs) => {
+            if (!val || val === '-') return fallbackTs;
+            const ts = new Date(val).getTime();
+            return isNaN(ts) ? fallbackTs : ts;
+        };
         if (sortVal === 'endDateAsc') {
-            filtered.sort((a, b) => new Date(a.endDate || '9999-12-31') - new Date(b.endDate || '9999-12-31'));
+            filtered.sort((a, b) => toDateTs(a.endDate, 253402214400000) - toDateTs(b.endDate, 253402214400000));
         } else if (sortVal === 'endDateDesc') {
-            filtered.sort((a, b) => new Date(b.endDate || '1970-01-01') - new Date(a.endDate || '1970-01-01'));
+            filtered.sort((a, b) => toDateTs(b.endDate, 0) - toDateTs(a.endDate, 0));
         } else if (sortVal === 'budgetDesc') {
             filtered.sort((a, b) => (b.budget || 0) - (a.budget || 0));
         } else if (sortVal === 'budgetAsc') {
             filtered.sort((a, b) => (a.budget || 0) - (b.budget || 0));
         } else if (sortVal === 'publishDateDesc') {
-            filtered.sort((a, b) => new Date(b.publishDate || '1970-01-01') - new Date(a.publishDate || '1970-01-01'));
+            filtered.sort((a, b) => toDateTs(b.publishDate, 0) - toDateTs(a.publishDate, 0));
         }
 
         // 3. 상태 업데이트 및 리렌더링
