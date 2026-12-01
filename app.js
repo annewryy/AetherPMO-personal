@@ -1210,6 +1210,10 @@ class AetherPMO {
             this.activeBiddingStatusFilter = 'all';
             this.activeDetailTab = 'overview';
             this.aiChatHistory = []; // 로그아웃 시 AI 대화 이력 초기화
+            this._aiHealthUnavailable = false;
+            this._aiHealthLastOk = false;
+            this._aiHealthLastCheckedAt = 0;
+            this._aiHealthModel = null;
             if (this.state) {
                 this.state.userRole = 'PM';
             }
@@ -7290,39 +7294,65 @@ class AetherPMO {
     }
 
     // -----------------------------------------------------------------------
-    // Aether AI 어시스턴트 (Ollama 로컬 LLM 연동 및 챗봇 위젯)
+    // Aether AI 어시스턴트 (실시간 AI 연동 및 챗봇 위젯)
     // -----------------------------------------------------------------------
 
-    async checkAIHealth() {
+    _setAIHealthStatus(message, color) {
         const badge = document.getElementById('ai-status-badge');
         const indicator = document.getElementById('ai-status-indicator');
-        const setStatus = (message, color) => {
-            if (badge) { badge.style.color = color; badge.textContent = message; }
-            if (indicator) indicator.style.background = color;
-        };
+        if (badge) { badge.style.color = color; badge.textContent = message; }
+        if (indicator) indicator.style.background = color;
+    }
 
-        // Avoid re-requesting a known unavailable inference service each time
-        // the home screen or AI chat is opened; refresh the page to retry.
-        if (this._aiHealthUnavailable) {
-            setStatus('● AI 비활성화 (추론 서버 미연결)', '#94a3b8');
-            return false;
-        }
+    async checkAIHealth(options = {}) {
+        const force = Boolean(options && options.force);
+        const retryOnOpen = Boolean(options && options.retryOnOpen);
+        const setStatus = (message, color) => this._setAIHealthStatus(message, color);
+
+        // 중복 동시 API 호출 방지
         if (this._aiHealthPromise) return this._aiHealthPromise;
+
+        // 불필요한 반복 호출 방지 (정상 상태 30초 캐시, 실패 상태 자동 재시도 5초 쿨다운; 위젯 재오픈/강제 검사 시 즉시 재검사)
+        const now = Date.now();
+        const elapsed = now - (this._aiHealthLastCheckedAt || 0);
+        const HEALTHY_CACHE_MS = 30000;
+        const RETRY_COOLDOWN_MS = 5000;
+
+        if (!force) {
+            if (!this._aiHealthUnavailable && this._aiHealthLastOk && elapsed < HEALTHY_CACHE_MS) {
+                setStatus(`● 연결 가능 (${this._aiHealthModel || 'AI'})`, '#10b981');
+                return true;
+            }
+            if (this._aiHealthUnavailable && !retryOnOpen && elapsed < RETRY_COOLDOWN_MS) {
+                setStatus('● AI 비활성화 (추론 서버 미연결)', '#94a3b8');
+                return false;
+            }
+        }
 
         setStatus('● 연결 상태 확인 중...', '#f59e0b');
         this._aiHealthPromise = (async () => {
             try {
                 const res = await fetch('/api/ai/health', { method: 'GET', cache: 'no-store' });
                 const data = await res.json().catch(() => ({}));
-                if (res.ok && data.status === 'ok') {
-                    setStatus(`● 연결 가능 (${data.model || 'Ollama 로컬 LLM'})`, '#10b981');
+                this._aiHealthLastCheckedAt = Date.now();
+                if (res.ok && (
+                    data.status === 'ok' ||
+                    (data.status === 'ready' && data.healthy === true)
+                )) {
+                    this._aiHealthUnavailable = false;
+                    this._aiHealthLastOk = true;
+                    this._aiHealthModel = data.model || 'AI';
+                    setStatus(`● 연결 가능 (${this._aiHealthModel})`, '#10b981');
                     return true;
                 }
                 this._aiHealthUnavailable = true;
+                this._aiHealthLastOk = false;
                 setStatus('● AI 비활성화 (추론 서버 미연결)', '#94a3b8');
                 return false;
             } catch (error) {
+                this._aiHealthLastCheckedAt = Date.now();
                 this._aiHealthUnavailable = true;
+                this._aiHealthLastOk = false;
                 setStatus('● AI 비활성화 (추론 서버 미연결)', '#94a3b8');
                 return false;
             } finally {
@@ -7335,9 +7365,10 @@ class AetherPMO {
     toggleAIChat() {
         const panel = document.getElementById('ai-chat-panel');
         if (!panel) return;
-        panel.classList.toggle('open');
-        if (panel.classList.contains('open')) {
-            this.checkAIHealth();
+        const isOpen = panel.classList.toggle('open');
+        this.aiChatOpen = isOpen;
+        if (isOpen) {
+            this.checkAIHealth({ retryOnOpen: true });
             const input = document.getElementById('ai-chat-input');
             if (input) input.focus();
             const msgs = document.getElementById('ai-chat-messages');
@@ -7378,15 +7409,22 @@ class AetherPMO {
         const typingId = 'typing-' + Math.random().toString(36).substring(2, 9);
         if (chatMsgsEl) {
             const typingEl = document.createElement('div');
+            const modelLabel = this._aiHealthModel ? ` (${this._aiHealthModel})` : '';
             if (targetWidget === 'portal') {
                 typingEl.className = 'portal-chat-msg-row ai';
                 typingEl.id = typingId;
-                typingEl.innerHTML = `
-                    <div class="portal-chat-bubble" style="background:var(--bg-hover-item); border:1px solid var(--bg-card-border); color:var(--text-muted); font-style:italic; display:flex; align-items:center; gap:6px;">
-                        <span class="typing-dot" style="animation:pulse 1.2s infinite; font-size:10px;">●</span>
-                        <span>Aether AI (Ollama 로컬 LLM) 분석중...</span>
-                    </div>
-                `;
+                const bubbleDiv = document.createElement('div');
+                bubbleDiv.className = 'portal-chat-bubble';
+                bubbleDiv.style.cssText = 'background:var(--bg-hover-item); border:1px solid var(--bg-card-border); color:var(--text-muted); font-style:italic; display:flex; align-items:center; gap:6px;';
+                const dotSpan = document.createElement('span');
+                dotSpan.className = 'typing-dot';
+                dotSpan.style.cssText = 'animation:pulse 1.2s infinite; font-size:10px;';
+                dotSpan.textContent = '●';
+                const textSpan = document.createElement('span');
+                textSpan.textContent = `Aether AI${modelLabel} 분석중...`;
+                bubbleDiv.appendChild(dotSpan);
+                bubbleDiv.appendChild(textSpan);
+                typingEl.appendChild(bubbleDiv);
             } else {
                 typingEl.className = 'ai-message bot';
                 typingEl.id = typingId;
@@ -7395,10 +7433,13 @@ class AetherPMO {
                 typingEl.style.gap = '6px';
                 typingEl.style.fontStyle = 'italic';
                 typingEl.style.color = 'var(--text-muted)';
-                typingEl.innerHTML = `
-                    <span style="display:inline-block; animation:pulse 1.2s infinite; color:var(--primary); font-size:12px;">●</span>
-                    <span>Aether AI (Ollama 로컬 LLM) 분석중...</span>
-                `;
+                const dotSpan = document.createElement('span');
+                dotSpan.style.cssText = 'display:inline-block; animation:pulse 1.2s infinite; color:var(--primary); font-size:12px;';
+                dotSpan.textContent = '●';
+                const textSpan = document.createElement('span');
+                textSpan.textContent = `Aether AI${modelLabel} 분석중...`;
+                typingEl.appendChild(dotSpan);
+                typingEl.appendChild(textSpan);
             }
             chatMsgsEl.appendChild(typingEl);
             chatMsgsEl.scrollTop = chatMsgsEl.scrollHeight;
@@ -7414,9 +7455,20 @@ class AetherPMO {
         if (this.supabase && this.supabase.auth) {
             try {
                 const { data: { session } } = await this.supabase.auth.getSession();
-                accessToken = session?.access_token;
+                accessToken = session?.access_token || null;
             } catch (e) {
                 console.warn('[AI Assistant] getSession error:', e);
+            }
+        }
+        if (!accessToken) {
+            try {
+                const rawSess = sessionStorage.getItem('aether_pmo_session') || localStorage.getItem('aether_pmo_session');
+                if (rawSess) {
+                    const parsedSess = JSON.parse(rawSess);
+                    accessToken = parsedSess?.access_token || parsedSess?.token || null;
+                }
+            } catch (e) {
+                // ignore malformed local session
             }
         }
 
@@ -7460,7 +7512,20 @@ class AetherPMO {
                 } catch (e) {
                     // non-JSON error
                 }
-                const errDisplay = `⚠️ **[오류 발생 - ${response.status}]**<br>${errorDetail}`;
+                if (response.status >= 500) {
+                    this._aiHealthUnavailable = true;
+                    this._aiHealthLastOk = false;
+                    this._aiHealthLastCheckedAt = Date.now();
+                    this._setAIHealthStatus('● AI 비활성화 (추론 서버 미연결)', '#94a3b8');
+                }
+                let errDisplay;
+                if (response.status === 401) {
+                    errDisplay = `⚠️ **[인증 오류 - 401]**<br>${errorDetail}<br>세션이 만료되었을 수 있습니다. 다시 로그인한 후 시도해주세요.`;
+                } else if (response.status === 403) {
+                    errDisplay = `⚠️ **[접근 제한 - 403]**<br>${errorDetail}`;
+                } else {
+                    errDisplay = `⚠️ **[오류 발생 - ${response.status}]**<br>${errorDetail}`;
+                }
                 if (targetWidget === 'portal') {
                     this.appendPortalChatBubble(errDisplay, 'ai');
                 } else {
@@ -7472,6 +7537,15 @@ class AetherPMO {
             const data = await response.json();
             const answer = data.answer || '답변을 생성할 수 없습니다.';
             const sources = Array.isArray(data.sources) ? data.sources : [];
+
+            // 정상 응답 수신 시 비활성화 상태 자동 해제 및 모델명 동기화
+            if (this._aiHealthUnavailable || !this._aiHealthLastOk || (data.metadata?.model && data.metadata.model !== this._aiHealthModel)) {
+                this._aiHealthUnavailable = false;
+                this._aiHealthLastOk = true;
+                this._aiHealthLastCheckedAt = Date.now();
+                this._aiHealthModel = data.metadata?.model || this._aiHealthModel || 'AI';
+                this._setAIHealthStatus(`● 연결 가능 (${this._aiHealthModel})`, '#10b981');
+            }
 
             // 5. 대화 이력 메모리 누적 (최근 10개 유지)
             if (!Array.isArray(this.aiChatHistory)) {
@@ -7493,6 +7567,10 @@ class AetherPMO {
         } catch (netErr) {
             removeTyping();
             console.error('[AI Assistant Network Error]:', netErr);
+            this._aiHealthUnavailable = true;
+            this._aiHealthLastOk = false;
+            this._aiHealthLastCheckedAt = Date.now();
+            this._setAIHealthStatus('● AI 비활성화 (추론 서버 미연결)', '#94a3b8');
             const netErrMsg = `⚠️ **[네트워크 오류]**<br>AI 백엔드 서버와 통신할 수 없습니다. (상세: ${netErr.message || netErr})`;
             if (targetWidget === 'portal') {
                 this.appendPortalChatBubble(netErrMsg, 'ai');
@@ -32780,34 +32858,7 @@ renderTodayTasksRoleBased(todayStr) {
         }
     }
 
-    toggleAIChat() {
-        const panel = document.getElementById('ai-chat-panel');
-        if (!panel) return;
-
-        if (!this.aiChatOpen) {
-            panel.classList.add('open');
-            this.aiChatOpen = true;
-        } else {
-            panel.classList.remove('open');
-            this.aiChatOpen = false;
-        }
-    }
-
-    sendAIPreset(text) {
-        this.addUserMessage(text);
-        this.generateAIResponse(text);
-    }
-
-    sendAIMessage() {
-        const input = document.getElementById('ai-chat-input');
-        if (!input || !input.value.trim()) return;
-
-        const query = input.value.trim();
-        this.addUserMessage(query);
-        input.value = '';
-
-        this.generateAIResponse(query);
-    }
+    // [중복 제거됨] toggleAIChat, sendAIPreset, sendAIMessage는 상단 실시간 AI API 연동 메서드를 사용합니다.
 
     addUserMessage(text) {
         const container = document.getElementById('ai-chat-messages');
