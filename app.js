@@ -2666,10 +2666,445 @@ class AetherPMO {
                     if (error) console.error('[Supabase Sync] profile_upsert error:', error);
                     break;
                 }
+                case 'vendor_contact_upsert': {
+                    const v = data;
+                    if (!v) {
+                        throw new Error('협력업체 담당자 정보가 올바르지 않습니다.');
+                    }
+                    const uuidId = this.toVendorContactUuid(v);
+                    const actorId = (this.currentUser && this.isUuid(this.currentUser.id)) ? this.currentUser.id : null;
+                    const dbVendor = {
+                        id: uuidId,
+                        category: v.category || '협력사',
+                        company: String(v.company || '').trim(),
+                        name: String(v.name || '').trim(),
+                        job_role: v.jobRole || '',
+                        department: v.department || '',
+                        position: v.position || '',
+                        phone: v.phone || '',
+                        email: v.email || '',
+                        project_id: v.projectId || null,
+                        project_name: v.projectName || '',
+                        status: v.status || 'ACTIVE',
+                        remarks: v.remarks || '',
+                        updated_at: new Date().toISOString()
+                    };
+                    if (actorId) {
+                        dbVendor.updated_by = actorId;
+                        if (v._isNew) dbVendor.created_by = actorId;
+                    }
+                    const { data: savedVendor, error } = await this.supabase
+                        .from('vendor_contacts')
+                        .upsert(dbVendor, { onConflict: 'id' })
+                        .select('*')
+                        .single();
+                    if (error) {
+                        console.error('[Supabase Sync] vendor_contact_upsert error:', error, 'payload:', dbVendor);
+                        throw error;
+                    }
+                    if (!savedVendor) {
+                        throw new Error('[Supabase] vendor_contact_upsert: 저장된 행이 반환되지 않았습니다. RLS 정책을 확인하세요.');
+                    }
+                    this.vendorContactsLoadedFromDb = true;
+                    const normalized = this.normalizeVendorContactFromDb(savedVendor);
+                    if (!Array.isArray(this.state.vendorContacts)) this.state.vendorContacts = [];
+                    const idx = this.state.vendorContacts.findIndex(item => item.id === normalized.id || item.id === v.id);
+                    if (idx >= 0) this.state.vendorContacts[idx] = normalized;
+                    else this.state.vendorContacts.push(normalized);
+                    this.setVendorContactsMigrationMeta({ allDeletedByUser: false });
+                    return normalized;
+                }
+                case 'vendor_contact_bulk_upsert': {
+                    const list = Array.isArray(data) ? data : [];
+                    if (list.length === 0) break;
+                    const nowIso = new Date().toISOString();
+                    const actorId = (this.currentUser && this.isUuid(this.currentUser.id)) ? this.currentUser.id : null;
+                    const dbVendors = list.map(v => {
+                        const uuidId = this.toVendorContactUuid(v);
+                        const row = {
+                            id: uuidId,
+                            category: v.category || '협력사',
+                            company: String(v.company || '').trim(),
+                            name: String(v.name || '').trim(),
+                            job_role: v.jobRole || '',
+                            department: v.department || '',
+                            position: v.position || '',
+                            phone: v.phone || '',
+                            email: v.email || '',
+                            project_id: v.projectId || null,
+                            project_name: v.projectName || '',
+                            status: v.status || 'ACTIVE',
+                            remarks: v.remarks || '',
+                            updated_at: nowIso
+                        };
+                        if (actorId) {
+                            row.created_by = actorId;
+                            row.updated_by = actorId;
+                        }
+                        return row;
+                    });
+                    const { data: savedRows, error } = await this.supabase
+                        .from('vendor_contacts')
+                        .upsert(dbVendors, { onConflict: 'id' })
+                        .select('*');
+                    if (error) {
+                        console.error('[Supabase Sync] vendor_contact_bulk_upsert error:', error);
+                        throw error;
+                    }
+                    this.vendorContactsLoadedFromDb = true;
+                    if (Array.isArray(savedRows) && savedRows.length > 0) {
+                        const byId = new Map(savedRows.map(r => [r.id, this.normalizeVendorContactFromDb(r)]));
+                        this.state.vendorContacts = (this.state.vendorContacts || []).map(item => byId.get(item.id) || item);
+                        this.setVendorContactsMigrationMeta({ allDeletedByUser: false });
+                    }
+                    return savedRows || [];
+                }
+                case 'vendor_contact_delete': {
+                    if (!data) break;
+                    const resolvedDeleteId = this.resolveVendorContactDbUuid(data);
+                    if (!resolvedDeleteId) {
+                        console.warn(`[Supabase Sync] Skipping vendor_contact_delete for local-only non-UUID id: ${data}`);
+                        break;
+                    }
+                    const { error } = await this.supabase
+                        .from('vendor_contacts')
+                        .delete()
+                        .eq('id', resolvedDeleteId);
+                    if (error) {
+                        console.error('[Supabase Sync] vendor_contact_delete error:', error);
+                        throw error;
+                    }
+                    break;
+                }
+                case 'vendor_contact_delete_many': {
+                    const rawIds = Array.isArray(data) ? data.map(String).filter(Boolean) : [];
+                    const validIds = [...new Set(rawIds.map(id => this.resolveVendorContactDbUuid(id)).filter(Boolean))];
+                    if (validIds.length === 0) break;
+                    const { error } = await this.supabase
+                        .from('vendor_contacts')
+                        .delete()
+                        .in('id', validIds);
+                    if (error) {
+                        console.error('[Supabase Sync] vendor_contact_delete_many error:', error);
+                        throw error;
+                    }
+                    break;
+                }
             }
         } catch (e) {
             console.error('[Supabase Sync] Exception caught during sync:', type, e);
+            if (typeof type === 'string' && type.startsWith('vendor_contact_')) {
+                throw e;
+            }
         }
+    }
+
+    normalizeVendorContactFromDb(row) {
+        if (!row) return null;
+        const projectId = row.project_id || row.projectId || null;
+        const resolvedProjName = row.project_name || row.projectName
+            || (projectId ? (this.state?.projects?.find(p => p.id === projectId)?.name || '') : '');
+        return {
+            id: row.id,
+            category: row.category || '협력사',
+            company: row.company || '',
+            name: row.name || '',
+            jobRole: row.job_role ?? row.jobRole ?? '',
+            department: row.department || '',
+            position: row.position || '',
+            phone: row.phone || '',
+            email: row.email || '',
+            projectId,
+            projectName: resolvedProjName,
+            status: row.status || 'ACTIVE',
+            remarks: row.remarks || '',
+            createdAt: row.created_at || row.createdAt || null,
+            updatedAt: row.updated_at || row.updatedAt || null
+        };
+    }
+
+    getVendorContactIdentityKey(v) {
+        if (!v) return '';
+        const company = String(v.company || '').trim().toLowerCase();
+        const name = String(v.name || '').trim().toLowerCase();
+        const phoneDigits = String(v.phone || '').replace(/[^0-9]/g, '');
+        if (phoneDigits) return `${company}|${name}|${phoneDigits}`;
+        const email = String(v.email || '').trim().toLowerCase();
+        if (email) return `${company}|${name}|email:${email}`;
+        return `${company}|${name}|id:${String(v.id || '').trim()}`;
+    }
+
+    isUnmodifiedDefaultVendorContact(v) {
+        if (!v || !v.id) return false;
+        const defaults = typeof this.getDefaultVendorContacts === 'function' ? this.getDefaultVendorContacts() : [];
+        const match = defaults.find(d => d.id === v.id);
+        if (!match) return false;
+        return (
+            String(v.company || '').trim() === String(match.company || '').trim() &&
+            String(v.name || '').trim() === String(match.name || '').trim() &&
+            String(v.phone || '').trim() === String(match.phone || '').trim() &&
+            String(v.email || '').trim() === String(match.email || '').trim() &&
+            String(v.jobRole || '').trim() === String(match.jobRole || '').trim() &&
+            String(v.position || '').trim() === String(match.position || '').trim() &&
+            String(v.category || '').trim() === String(match.category || '').trim() &&
+            String(v.status || 'ACTIVE').trim() === String(match.status || 'ACTIVE').trim() &&
+            String(v.remarks || '').trim() === String(match.remarks || '').trim()
+        );
+    }
+
+    deterministicUuidFromSeed(seedStr) {
+        const str = String(seedStr || '');
+        const fnv1a = (input, init) => {
+            let h = init >>> 0;
+            for (let i = 0; i < input.length; i++) {
+                h ^= input.charCodeAt(i);
+                h = Math.imul(h, 0x01000193) >>> 0;
+            }
+            return h >>> 0;
+        };
+        const h1 = fnv1a(str + '#1', 0x811c9dc5);
+        const h2 = fnv1a(str + '#2', 0x9e3779b9);
+        const h3 = fnv1a(str + '#3', 0x85ebca6b);
+        const h4 = fnv1a(str + '#4', 0xc2b2ae35);
+        const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+        const raw = hex(h1) + hex(h2) + hex(h3) + hex(h4);
+        const versionNibble = '5';
+        const variantNibble = ((parseInt(raw[16], 16) & 0x3) | 0x8).toString(16);
+        return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-${versionNibble}${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
+    }
+
+    getVendorContactIdMap() {
+        try {
+            const raw = localStorage.getItem('aether_pms_vendor_contacts_id_map_v1');
+            const parsed = raw ? JSON.parse(raw) : {};
+            return (parsed && typeof parsed === 'object') ? parsed : {};
+        } catch (_) {
+            return {};
+        }
+    }
+
+    saveVendorContactIdMap(map) {
+        try {
+            if (!this.demoMode) {
+                localStorage.setItem('aether_pms_vendor_contacts_id_map_v1', JSON.stringify(map || {}));
+            }
+        } catch (_) {}
+    }
+
+    resolveVendorContactDbUuid(rawId) {
+        if (!rawId) return null;
+        const idStr = String(rawId).trim();
+        if (this.isUuid(idStr)) return idStr.toLowerCase();
+        const idMap = this.getVendorContactIdMap();
+        const mapped = idMap[idStr];
+        return (mapped && this.isUuid(mapped)) ? mapped.toLowerCase() : null;
+    }
+
+    toVendorContactUuid(vendorOrId) {
+        const isObj = vendorOrId && typeof vendorOrId === 'object';
+        const rawId = isObj ? String(vendorOrId.id || '').trim() : String(vendorOrId || '').trim();
+        if (rawId && this.isUuid(rawId)) return rawId.toLowerCase();
+        const idMap = this.getVendorContactIdMap();
+        if (rawId && idMap[rawId] && this.isUuid(idMap[rawId])) {
+            return idMap[rawId].toLowerCase();
+        }
+        const identitySeed = isObj ? this.getVendorContactIdentityKey(vendorOrId) : rawId;
+        const generated = identitySeed
+            ? this.deterministicUuidFromSeed(`aetherpmo:vendor-contact:${identitySeed}`)
+            : this.generateUuid();
+        if (rawId) {
+            idMap[rawId] = generated;
+            this.saveVendorContactIdMap(idMap);
+        }
+        return generated;
+    }
+
+    backupLocalVendorContacts(localContacts) {
+        if (!Array.isArray(localContacts) || localContacts.length === 0) return null;
+        try {
+            const backupKey = 'aether_pms_vendor_contacts_backup_v1';
+            let existingBackup = null;
+            try {
+                const raw = localStorage.getItem(backupKey);
+                if (raw) existingBackup = JSON.parse(raw);
+            } catch (_) {}
+            const existingList = Array.isArray(existingBackup?.contacts) ? existingBackup.contacts : [];
+            const merged = [...existingList];
+            const seenKeys = new Set(existingList.map(c => this.getVendorContactIdentityKey(c)));
+            const seenIds = new Set(existingList.map(c => String(c.id || '')));
+            localContacts.forEach(c => {
+                if (!c || (!c.company && !c.name)) return;
+                const key = this.getVendorContactIdentityKey(c);
+                const cid = String(c.id || '');
+                if (!seenKeys.has(key) && (!cid || !seenIds.has(cid))) {
+                    merged.push(Object.assign({}, c));
+                    seenKeys.add(key);
+                    if (cid) seenIds.add(cid);
+                }
+            });
+            const snapshot = {
+                backedUpAt: existingBackup?.backedUpAt || new Date().toISOString(),
+                lastUpdatedAt: new Date().toISOString(),
+                source: 'localStorage',
+                count: merged.length,
+                contacts: merged
+            };
+            if (!this.demoMode) {
+                localStorage.setItem(backupKey, JSON.stringify(snapshot));
+            }
+            return snapshot;
+        } catch (err) {
+            console.warn('[VendorContacts Backup] Failed to write localStorage backup:', err);
+            return null;
+        }
+    }
+
+    getVendorContactsMigrationMeta() {
+        try {
+            const raw = localStorage.getItem('aether_pms_vendor_contacts_migration_v1');
+            const parsed = raw ? JSON.parse(raw) : {};
+            return (parsed && typeof parsed === 'object') ? parsed : {};
+        } catch (_) {
+            return {};
+        }
+    }
+
+    setVendorContactsMigrationMeta(patch) {
+        try {
+            if (this.demoMode) return;
+            const current = this.getVendorContactsMigrationMeta();
+            const next = Object.assign({}, current, patch, { updatedAt: new Date().toISOString() });
+            localStorage.setItem('aether_pms_vendor_contacts_migration_v1', JSON.stringify(next));
+        } catch (_) {}
+    }
+
+    async migrateLocalVendorContactsToSupabase(localContacts, dbContacts = []) {
+        const safeLocal = Array.isArray(localContacts) ? localContacts : [];
+        const safeDb = Array.isArray(dbContacts) ? dbContacts : [];
+        if (safeLocal.length === 0) {
+            return { status: 'noop', contacts: safeDb, migratedCount: 0, skippedDuplicates: 0, skippedDefaults: 0 };
+        }
+
+        // 1. 이관 전 항상 원본 localStorage 데이터 백업
+        this.backupLocalVendorContacts(safeLocal);
+
+        const existingIds = new Set(safeDb.map(c => String(c.id || '').toLowerCase()));
+        const existingKeys = new Set(safeDb.map(c => this.getVendorContactIdentityKey(c)));
+        const batchKeys = new Set();
+        const batchIds = new Set();
+        const toInsert = [];
+        let skippedDuplicates = 0;
+        let skippedDefaults = 0;
+        const nowIso = new Date().toISOString();
+        const actorId = (this.currentUser && this.isUuid(this.currentUser.id)) ? this.currentUser.id : null;
+
+        for (const item of safeLocal) {
+            if (!item) continue;
+            const company = String(item.company || '').trim();
+            const name = String(item.name || '').trim();
+            if (!company || !name) continue;
+
+            if (this.isUnmodifiedDefaultVendorContact(item)) {
+                skippedDefaults++;
+                continue;
+            }
+
+            const identityKey = this.getVendorContactIdentityKey(item);
+            const targetUuid = this.toVendorContactUuid(item);
+
+            if (existingIds.has(targetUuid) || existingKeys.has(identityKey) || batchIds.has(targetUuid) || batchKeys.has(identityKey)) {
+                skippedDuplicates++;
+                continue;
+            }
+
+            batchIds.add(targetUuid);
+            batchKeys.add(identityKey);
+
+            const statusRaw = String(item.status || 'ACTIVE').trim().toUpperCase();
+            const status = ['ACTIVE', 'STANDBY', 'CLOSED'].includes(statusRaw) ? statusRaw : 'ACTIVE';
+            const dbRow = {
+                id: targetUuid,
+                category: String(item.category || '협력사').trim() || '협력사',
+                company,
+                name,
+                job_role: String(item.jobRole || item.job_role || '').trim(),
+                department: String(item.department || '').trim(),
+                position: String(item.position || '').trim(),
+                phone: this.sanitizeVendorPhone(item.phone || ''),
+                email: String(item.email || '').trim(),
+                project_id: item.projectId || item.project_id || null,
+                project_name: String(item.projectName || item.project_name || '').trim(),
+                status,
+                remarks: String(item.remarks || '').trim(),
+                updated_at: nowIso
+            };
+            if (actorId) {
+                dbRow.created_by = actorId;
+                dbRow.updated_by = actorId;
+            }
+            toInsert.push(dbRow);
+        }
+
+        if (toInsert.length === 0) {
+            return {
+                status: 'nothing_to_migrate',
+                contacts: safeDb,
+                migratedCount: 0,
+                skippedDuplicates,
+                skippedDefaults
+            };
+        }
+
+        try {
+            const { data: savedRows, error } = await this.supabase
+                .from('vendor_contacts')
+                .upsert(toInsert, { onConflict: 'id' })
+                .select('*');
+            if (error) {
+                console.warn('[VendorContacts Migration] Supabase upsert failed; keeping local contacts intact:', error);
+                return { status: 'error', error, contacts: safeDb, migratedCount: 0, skippedDuplicates, skippedDefaults };
+            }
+            const normalizedSaved = (savedRows || []).map(r => this.normalizeVendorContactFromDb(r)).filter(Boolean);
+            const mergedById = new Map(safeDb.map(c => [String(c.id).toLowerCase(), c]));
+            normalizedSaved.forEach(c => mergedById.set(String(c.id).toLowerCase(), c));
+            const mergedContacts = [...mergedById.values()];
+            this.setVendorContactsMigrationMeta({
+                completedAt: nowIso,
+                migratedCount: normalizedSaved.length,
+                skippedDuplicates,
+                skippedDefaults,
+                allDeletedByUser: false
+            });
+            console.log(`[VendorContacts Migration] Migrated ${normalizedSaved.length} contact(s) to Supabase (skippedDuplicates=${skippedDuplicates}, skippedDefaults=${skippedDefaults}).`);
+            return {
+                status: 'migrated',
+                contacts: mergedContacts,
+                migratedCount: normalizedSaved.length,
+                skippedDuplicates,
+                skippedDefaults
+            };
+        } catch (err) {
+            console.warn('[VendorContacts Migration] Exception during migration; keeping local contacts intact:', err);
+            return { status: 'error', error: err, contacts: safeDb, migratedCount: 0, skippedDuplicates, skippedDefaults };
+        }
+    }
+
+    formatVendorDbError(err) {
+        const code = err?.code || '';
+        const msg = err?.message || String(err || '');
+        if (code === '42P01' || code === 'PGRST205' || (/vendor_contacts/i.test(msg) && /does not exist|schema cache|not found/i.test(msg))) {
+            return 'DB에 vendor_contacts 테이블이 생성되지 않았습니다. Supabase SQL Editor에서 migration_vendor_contacts.sql을 먼저 실행해주세요.';
+        }
+        if (code === '42501' || /row-level security|permission denied/i.test(msg)) {
+            return 'DB 저장 권한(RLS 정책)이 부족합니다. 관리자 계정 권한 또는 vendor_contacts RLS 정책을 확인해주세요.';
+        }
+        if (code === '23505' || /uq_vendor_contacts_identity|duplicate key/i.test(msg)) {
+            return '동일한 업체명, 담당자 성명, 연락처로 등록된 담당자가 이미 존재합니다.';
+        }
+        if (code === '22P02' || /invalid input syntax for type uuid/i.test(msg)) {
+            return '담당자 ID(UUID) 형식이 올바르지 않습니다. 새로고침 후 다시 시도해주세요.';
+        }
+        return msg || 'DB 저장 중 알 수 없는 오류가 발생했습니다.';
     }
 
     /**
@@ -2789,12 +3224,28 @@ class AetherPMO {
                 }
             }
             let projectArtifactsDb = [];
+            let vendorContactsDb = [];
+            let vendorContactsLoadedFromDb = false;
             if (this.useSupabase) {
                 try {
                     const { data: dbPa, error: errPa } = await this.supabase.from('project_artifacts').select('*');
                     if (!errPa && dbPa) projectArtifactsDb = dbPa;
                 } catch (e) {
                     console.warn('[Supabase] project_artifacts table fetch failed.', e);
+                }
+                try {
+                    const { data: dbVendors, error: errVendors } = await this.supabase
+                        .from('vendor_contacts')
+                        .select('*')
+                        .order('created_at', { ascending: true });
+                    if (errVendors) {
+                        console.warn('[Supabase] vendor_contacts table fetch failed. Using local storage/defaults.', errVendors);
+                    } else if (Array.isArray(dbVendors)) {
+                        vendorContactsDb = dbVendors;
+                        vendorContactsLoadedFromDb = true;
+                    }
+                } catch (e) {
+                    console.warn('[Supabase] vendor_contacts table fetch exception. Using local storage/defaults.', e);
                 }
             }
 
@@ -3064,7 +3515,8 @@ class AetherPMO {
                 }
             });
 
-            // LocalStorage fallback merge for unsynced or locally enhanced properties
+            // LocalStorage fallback merge & safe non-destructive vendor_contacts migration
+            let localVendorContacts = [];
             try {
                 const storedStateStr = localStorage.getItem('aether_pms_state');
                 if (storedStateStr) {
@@ -3087,11 +3539,8 @@ class AetherPMO {
                     if (localState && localState.projectMethodologies) {
                         this.state.projectMethodologies = Object.assign({}, localState.projectMethodologies, this.state.projectMethodologies || {});
                     }
-                    // These contact directories currently live in the browser state rather than
-                    // dedicated Supabase tables. Restore them after the database-backed state is
-                    // rebuilt so a refresh does not replace newly saved contacts with seed data.
                     if (localState && Array.isArray(localState.vendorContacts)) {
-                        this.state.vendorContacts = localState.vendorContacts;
+                        localVendorContacts = localState.vendorContacts;
                     }
                     if (localState && Array.isArray(localState.customerContacts)) {
                         this.state.customerContacts = localState.customerContacts;
@@ -3099,6 +3548,60 @@ class AetherPMO {
                 }
             } catch (mergeErr) {
                 console.warn('[Supabase Load] Error merging local state:', mergeErr);
+            }
+
+            // 기존 localStorage 협력업체 담당자 데이터는 항상 먼저 백업 (유실 방지)
+            if (localVendorContacts.length > 0) {
+                this.backupLocalVendorContacts(localVendorContacts);
+            }
+
+            this.vendorContactsLoadedFromDb = vendorContactsLoadedFromDb;
+            if (vendorContactsLoadedFromDb) {
+                const dbMappedVendors = (vendorContactsDb || [])
+                    .map(row => this.normalizeVendorContactFromDb(row))
+                    .filter(Boolean);
+                const migrationMeta = this.getVendorContactsMigrationMeta();
+                const hasUnmigratedUserContacts = localVendorContacts.some(c => {
+                    if (!c || this.isUnmodifiedDefaultVendorContact(c)) return false;
+                    const key = this.getVendorContactIdentityKey(c);
+                    const mappedUuid = this.resolveVendorContactDbUuid(c.id);
+                    return !dbMappedVendors.some(d =>
+                        (mappedUuid && String(d.id).toLowerCase() === mappedUuid) ||
+                        this.getVendorContactIdentityKey(d) === key
+                    );
+                });
+
+                if (!this.demoMode && hasUnmigratedUserContacts) {
+                    const migrationResult = await this.migrateLocalVendorContactsToSupabase(localVendorContacts, dbMappedVendors);
+                    if (migrationResult.status === 'migrated') {
+                        this.state.vendorContacts = migrationResult.contacts;
+                    } else if (dbMappedVendors.length === 0 && localVendorContacts.length > 0 && !migrationMeta.allDeletedByUser) {
+                        // DB 이관 실패 시 빈 배열로 덮어쓰지 않고 기존 로컬 연락처 화면 유지
+                        this.state.vendorContacts = localVendorContacts;
+                    } else if (migrationResult.status === 'error') {
+                        // DB에 기존 행이 있고 추가 로컬 연락처 이관이 실패한 경우, 두 목록을 중복 제거 병합해 유실 방지
+                        const merged = [...dbMappedVendors];
+                        const seenKeys = new Set(merged.map(d => this.getVendorContactIdentityKey(d)));
+                        localVendorContacts.forEach(c => {
+                            if (!c || this.isUnmodifiedDefaultVendorContact(c)) return;
+                            const key = this.getVendorContactIdentityKey(c);
+                            if (!seenKeys.has(key)) {
+                                merged.push(c);
+                                seenKeys.add(key);
+                            }
+                        });
+                        this.state.vendorContacts = merged;
+                    } else {
+                        this.state.vendorContacts = dbMappedVendors;
+                    }
+                } else if (dbMappedVendors.length === 0 && localVendorContacts.length > 0 && !migrationMeta.allDeletedByUser) {
+                    // DB 조회 결과가 빈 배열이어도 기존 로컬 연락처가 있으면 화면에서 사라지지 않도록 보존
+                    this.state.vendorContacts = localVendorContacts;
+                } else {
+                    this.state.vendorContacts = dbMappedVendors;
+                }
+            } else if (localVendorContacts.length > 0) {
+                this.state.vendorContacts = localVendorContacts;
             }
 
             // 템플릿 데이터만 분리하여 globalTemplates에 매핑
@@ -28217,7 +28720,9 @@ renderTodayTasksRoleBased(todayStr) {
 
     renderVendorContactsView() {
         console.log('[renderVendorContactsView] Rendering vendor contacts...');
-        if (!Array.isArray(this.state.vendorContacts) || this.state.vendorContacts.length === 0) {
+        if (!Array.isArray(this.state.vendorContacts)) {
+            this.state.vendorContacts = this.vendorContactsLoadedFromDb ? [] : this.getDefaultVendorContacts();
+        } else if (this.state.vendorContacts.length === 0 && !this.vendorContactsLoadedFromDb && (!this.useSupabase || this.demoMode)) {
             this.state.vendorContacts = this.getDefaultVendorContacts();
         }
         const vendors = this.state.vendorContacts;
@@ -28395,15 +28900,28 @@ renderTodayTasksRoleBased(todayStr) {
         if (allCheck) { allCheck.checked = false; allCheck.indeterminate = false; }
     }
 
-    deleteSelectedVendorContacts() {
+    async deleteSelectedVendorContacts() {
         const ids = [...document.querySelectorAll('#vendor-contacts-table-body .vendor-row-check:checked')]
             .map(cb => cb.dataset.id);
         if (ids.length === 0) return;
         if (!confirm(`선택한 ${ids.length}개의 협력업체 담당자 연락처를 삭제하시겠습니까?`)) return;
-        this.state.vendorContacts = (this.state.vendorContacts || []).filter(v => !ids.includes(v.id));
-        this.saveState();
-        this.renderVendorContactsView();
-        if (typeof this.showToast === 'function') this.showToast(`${ids.length}개의 연락처가 삭제되었습니다.`);
+        const prevVendors = [...(this.state.vendorContacts || [])];
+        this.state.vendorContacts = prevVendors.filter(v => !ids.includes(v.id));
+        try {
+            await this.saveState('vendor_contact_delete_many', ids);
+            if (this.state.vendorContacts.length === 0) {
+                this.setVendorContactsMigrationMeta({ allDeletedByUser: true });
+            }
+            this.renderVendorContactsView();
+            if (typeof this.showToast === 'function') this.showToast(`${ids.length}개의 연락처가 삭제되었습니다.`);
+        } catch (err) {
+            this.state.vendorContacts = prevVendors;
+            try { if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state)); } catch (_) {}
+            const errMsg = this.formatVendorDbError(err);
+            console.error('[deleteSelectedVendorContacts] DB delete failed:', err);
+            if (typeof this.showToast === 'function') this.showToast(`삭제 실패: ${errMsg}`, 'error');
+            else alert(`삭제 실패: ${errMsg}`);
+        }
     }
 
     exportVendorContactsToExcel(selectedOnly = false) {
@@ -28487,7 +29005,7 @@ renderTodayTasksRoleBased(todayStr) {
         }
 
         const reader = new FileReader();
-        reader.onload = (e) => {
+        reader.onload = async (e) => {
             try {
                 const wb = XLSX.read(e.target.result, { type: 'binary' });
                 const ws = wb.Sheets[wb.SheetNames[0]];
@@ -28495,8 +29013,11 @@ renderTodayTasksRoleBased(todayStr) {
 
                 if (rows.length < 2) { alert('데이터가 없습니다.'); return; }
 
-                let added = 0, skipped = 0;
+                let added = 0, skipped = 0, skippedDupes = 0;
                 if (!Array.isArray(this.state.vendorContacts)) this.state.vendorContacts = [];
+                const prevVendors = [...this.state.vendorContacts];
+                const seenKeys = new Set(prevVendors.map(v => this.getVendorContactIdentityKey(v)));
+                const newRecords = [];
 
                 for (let i = 1; i < rows.length; i++) {
                     const r = rows[i];
@@ -28507,8 +29028,8 @@ renderTodayTasksRoleBased(todayStr) {
                     const rawStatus = String(r[7] || 'ACTIVE').trim().toUpperCase();
                     const status = ['ACTIVE', 'STANDBY', 'CLOSED'].includes(rawStatus) ? rawStatus : 'ACTIVE';
 
-                    this.state.vendorContacts.push({
-                        id: `vendor-${Date.now()}-${i}`,
+                    const rec = {
+                        id: this.generateUuid(),
                         category: String(r[0] || '협력사').trim(),
                         company,
                         name,
@@ -28521,15 +29042,44 @@ renderTodayTasksRoleBased(todayStr) {
                         projectName: '',
                         status,
                         remarks: String(r[8] || '').trim()
-                    });
+                    };
+                    const identityKey = this.getVendorContactIdentityKey(rec);
+                    if (seenKeys.has(identityKey)) {
+                        skippedDupes++;
+                        continue;
+                    }
+                    seenKeys.add(identityKey);
+                    newRecords.push(rec);
+                    this.state.vendorContacts.push(rec);
                     added++;
                 }
 
-                this.saveState();
-                this.renderVendorContactsView();
-                const msg = `✅ ${added}건 업로드 완료${skipped > 0 ? ` (${skipped}건 건너뜀 — 업체명/담당자 필수)` : ''}`;
-                if (typeof this.showToast === 'function') this.showToast(msg);
-                else alert(msg);
+                if (newRecords.length === 0) {
+                    const emptyMsg = skippedDupes > 0
+                        ? `업로드할 신규 데이터가 없습니다. (중복 ${skippedDupes}건 제외)`
+                        : '업로드할 유효한 데이터가 없습니다. (업체명/담당자 필수)';
+                    alert(emptyMsg);
+                    return;
+                }
+
+                try {
+                    await this.saveState('vendor_contact_bulk_upsert', newRecords);
+                    this.setVendorContactsMigrationMeta({ allDeletedByUser: false });
+                    this.renderVendorContactsView();
+                    const detailParts = [];
+                    if (skipped > 0) detailParts.push(`${skipped}건 필수값 누락`);
+                    if (skippedDupes > 0) detailParts.push(`${skippedDupes}건 중복 제외`);
+                    const msg = `✅ ${added}건 업로드 및 DB 저장 완료${detailParts.length > 0 ? ` (${detailParts.join(', ')})` : ''}`;
+                    if (typeof this.showToast === 'function') this.showToast(msg);
+                    else alert(msg);
+                } catch (dbErr) {
+                    this.state.vendorContacts = prevVendors;
+                    try { if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state)); } catch (_) {}
+                    const errMsg = this.formatVendorDbError(dbErr);
+                    console.error('[uploadVendorContactsExcel] DB save failed:', dbErr);
+                    if (typeof this.showToast === 'function') this.showToast(`엑셀 업로드 DB 저장 실패: ${errMsg}`, 'error');
+                    else alert(`엑셀 업로드 DB 저장 실패: ${errMsg}`);
+                }
             } catch (err) {
                 console.error('[uploadVendorContactsExcel]', err);
                 alert('파일 파싱 중 오류가 발생했습니다. 양식을 확인해주세요.');
@@ -28606,64 +29156,114 @@ renderTodayTasksRoleBased(todayStr) {
     }
 
     async saveVendorContact() {
+        if (this._savingVendorContact) return;
         if (!Array.isArray(this.state.vendorContacts)) this.state.vendorContacts = [];
 
-        const id = document.getElementById('vendor-modal-id')?.value;
+        const id = document.getElementById('vendor-modal-id')?.value?.trim() || '';
         const category = document.getElementById('vendor-modal-category')?.value;
         const company = document.getElementById('vendor-modal-company')?.value?.trim();
         const name = document.getElementById('vendor-modal-name')?.value?.trim();
-        const jobRole = document.getElementById('vendor-modal-job-role')?.value?.trim();
-        const position = document.getElementById('vendor-modal-position')?.value?.trim();
+        const jobRole = document.getElementById('vendor-modal-job-role')?.value?.trim() || '';
+        const position = document.getElementById('vendor-modal-position')?.value?.trim() || '';
         const phoneInput = document.getElementById('vendor-modal-phone');
         const phone = this.sanitizeVendorPhone(phoneInput?.value?.trim());
         if (phoneInput && phoneInput.value !== phone) phoneInput.value = phone;
-        const email = document.getElementById('vendor-modal-email')?.value?.trim();
-        const projectId = document.getElementById('vendor-modal-project')?.value;
+        const email = document.getElementById('vendor-modal-email')?.value?.trim() || '';
+        const projectId = document.getElementById('vendor-modal-project')?.value || '';
         const status = document.getElementById('vendor-modal-status')?.value || 'ACTIVE';
-        const remarks = document.getElementById('vendor-modal-remarks')?.value?.trim();
+        const remarks = document.getElementById('vendor-modal-remarks')?.value?.trim() || '';
 
         if (!company || !name || !phone) {
             alert('업체명, 담당자 성명, 연락처는 필수 입력 사항입니다.');
             return;
         }
 
+        const existingIdx = id ? this.state.vendorContacts.findIndex(v => v.id === id) : -1;
+        const existingItem = existingIdx >= 0 ? this.state.vendorContacts[existingIdx] : null;
+        const isNew = !existingItem;
+        const resolvedId = existingItem
+            ? this.toVendorContactUuid(existingItem)
+            : this.generateUuid();
+
         const projName = this.state.projects?.find(p => p.id === projectId)?.name || '';
 
         const dataObj = {
-            id: id || `vendor-${Date.now()}`,
+            id: resolvedId,
             category: category || '협력사',
             company,
             name,
             jobRole,
+            department: existingItem?.department || '',
             position,
             phone,
             email,
             projectId: projectId || null,
             projectName: projName,
             status,
-            remarks
+            remarks,
+            _isNew: isNew
         };
 
-        if (id) {
-            const idx = this.state.vendorContacts.findIndex(v => v.id === id);
-            if (idx >= 0) this.state.vendorContacts[idx] = dataObj;
-            else this.state.vendorContacts.push(dataObj);
+        const candidateKey = this.getVendorContactIdentityKey(dataObj);
+        const duplicate = this.state.vendorContacts.find((v, idx) =>
+            idx !== existingIdx && this.getVendorContactIdentityKey(v) === candidateKey
+        );
+        if (duplicate) {
+            alert('동일한 업체명, 담당자 성명, 연락처로 이미 등록된 담당자가 있습니다.');
+            return;
+        }
+
+        const prevVendors = [...this.state.vendorContacts];
+        if (existingIdx >= 0) {
+            this.state.vendorContacts[existingIdx] = dataObj;
         } else {
             this.state.vendorContacts.push(dataObj);
         }
 
-        await this.saveState();
-        this.closeVendorContactModal();
-        this.renderVendorContactsView();
-        if (typeof this.showToast === 'function') this.showToast('협력업체 담당자 정보가 저장되었습니다.');
+        this._savingVendorContact = true;
+        try {
+            await this.saveState('vendor_contact_upsert', dataObj);
+            delete dataObj._isNew;
+            this.setVendorContactsMigrationMeta({ allDeletedByUser: false });
+            try {
+                if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state));
+            } catch (_) {}
+            this.closeVendorContactModal();
+            this.renderVendorContactsView();
+            if (typeof this.showToast === 'function') this.showToast('협력업체 담당자 정보가 저장되었습니다.');
+        } catch (err) {
+            this.state.vendorContacts = prevVendors;
+            try {
+                if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state));
+            } catch (_) {}
+            const errMsg = this.formatVendorDbError(err);
+            console.error('[saveVendorContact] DB save failed:', err);
+            if (typeof this.showToast === 'function') this.showToast(`DB 저장 실패: ${errMsg}`, 'error');
+            else alert(`DB 저장 실패: ${errMsg}`);
+        } finally {
+            this._savingVendorContact = false;
+        }
     }
 
-    deleteVendorContact(id) {
+    async deleteVendorContact(id) {
         if (!confirm('이 업체 연락처를 삭제하시겠습니까?')) return;
-        this.state.vendorContacts = (this.state.vendorContacts || []).filter(v => v.id !== id);
-        this.saveState();
-        this.renderVendorContactsView();
-        if (typeof this.showToast === 'function') this.showToast('업체 연락처가 삭제되었습니다.');
+        const prevVendors = [...(this.state.vendorContacts || [])];
+        this.state.vendorContacts = prevVendors.filter(v => v.id !== id);
+        try {
+            await this.saveState('vendor_contact_delete', id);
+            if (this.state.vendorContacts.length === 0) {
+                this.setVendorContactsMigrationMeta({ allDeletedByUser: true });
+            }
+            this.renderVendorContactsView();
+            if (typeof this.showToast === 'function') this.showToast('업체 연락처가 삭제되었습니다.');
+        } catch (err) {
+            this.state.vendorContacts = prevVendors;
+            try { if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state)); } catch (_) {}
+            const errMsg = this.formatVendorDbError(err);
+            console.error('[deleteVendorContact] DB delete failed:', err);
+            if (typeof this.showToast === 'function') this.showToast(`삭제 실패: ${errMsg}`, 'error');
+            else alert(`삭제 실패: ${errMsg}`);
+        }
     }
 
     exportVendorContactsToExcel() {
