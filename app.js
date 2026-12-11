@@ -341,18 +341,22 @@ class AetherPMO {
         const isAuthenticated = await this.checkAuth();
 
         if (isAuthenticated) {
+            this._isTemporaryUnauthState = false;
             await this.loadState();
         } else {
-            // If not authenticated, load mock/localStorage state temporarily so layout renders
+            // If not authenticated, load mock state in-memory only so layout renders
+            // without overwriting existing user data in localStorage (e.g. vendorContacts).
             if (this.useSupabase) {
-                this.loadMockData();
+                this._isTemporaryUnauthState = true;
+                this.loadMockData({ persist: false });
             } else {
+                this._isTemporaryUnauthState = false;
                 await this.loadState();
             }
         }
 
-        // Auto purge okestrocloud.com proposal resources from state
-        if (this.state && Array.isArray(this.state.resources)) {
+        // Auto purge okestrocloud.com proposal resources from state (authenticated / local mode only)
+        if ((isAuthenticated || !this.useSupabase) && this.state && Array.isArray(this.state.resources)) {
             const beforeLen = this.state.resources.length;
             this.state.resources = this.state.resources.filter(r => {
                 const isProposal = r.isProposal === true || r.category === 'proposal' || String(r.id || '').startsWith('proposal-res-');
@@ -1132,8 +1136,9 @@ class AetherPMO {
 
                 passwordInput.value = '';
 
-                await this.loadState();
+                this._isTemporaryUnauthState = false;
                 await this.checkAuth();
+                await this.loadState();
 
                 window.location.hash = 'dashboard';
                 await this.handleRouting();
@@ -1926,14 +1931,17 @@ class AetherPMO {
      */
     async saveState(type = null, data = null, extra = null) {
         try {
-            if (!this.demoMode) {
+            if (!this.demoMode && !this._isTemporaryUnauthState) {
+                if (this.state && Array.isArray(this.state.vendorContacts)) {
+                    this.persistLocalVendorContactsCache(this.state.vendorContacts);
+                }
                 try {
                     localStorage.setItem('aether_pms_state', JSON.stringify(this.state));
                 } catch (lsErr) {
                     console.warn('[saveState] LocalStorage quota exceeded or storage disabled:', lsErr);
                 }
             }
-            if (this.useSupabase && type && !this.demoMode) {
+            if (this.useSupabase && type && !this.demoMode && !this._isTemporaryUnauthState) {
                 await this.syncDb(type, data, extra);
             }
         } catch (e) {
@@ -2919,6 +2927,67 @@ class AetherPMO {
         return generated;
     }
 
+    persistLocalVendorContactsCache(contacts) {
+        if (this.demoMode || this._isTemporaryUnauthState || !Array.isArray(contacts)) return;
+        try {
+            localStorage.setItem('aether_pms_vendor_contacts_v1', JSON.stringify(contacts));
+        } catch (err) {
+            console.warn('[VendorContacts Cache] Failed to persist dedicated cache:', err);
+        }
+    }
+
+    readLocalVendorContactsFromAllSources(parsedLocalState = null) {
+        const merged = [];
+        const seenKeys = new Set();
+        const addItems = (list) => {
+            if (!Array.isArray(list)) return;
+            list.forEach(item => {
+                if (!item || (!item.company && !item.name)) return;
+                const key = this.getVendorContactIdentityKey(item);
+                if (!seenKeys.has(key)) {
+                    seenKeys.add(key);
+                    merged.push(item);
+                }
+            });
+        };
+
+        try {
+            const dedicatedRaw = localStorage.getItem('aether_pms_vendor_contacts_v1');
+            if (dedicatedRaw) {
+                addItems(JSON.parse(dedicatedRaw));
+            }
+        } catch (_) {}
+
+        if (parsedLocalState && Array.isArray(parsedLocalState.vendorContacts)) {
+            addItems(parsedLocalState.vendorContacts);
+        } else {
+            try {
+                const stateRaw = localStorage.getItem('aether_pms_state');
+                if (stateRaw) {
+                    const parsed = JSON.parse(stateRaw);
+                    if (parsed && Array.isArray(parsed.vendorContacts)) {
+                        addItems(parsed.vendorContacts);
+                    }
+                }
+            } catch (_) {}
+        }
+
+        const migrationMeta = this.getVendorContactsMigrationMeta();
+        if (merged.length === 0 && !migrationMeta.allDeletedByUser) {
+            try {
+                const backupRaw = localStorage.getItem('aether_pms_vendor_contacts_backup_v1');
+                if (backupRaw) {
+                    const backup = JSON.parse(backupRaw);
+                    if (backup && Array.isArray(backup.contacts)) {
+                        addItems(backup.contacts);
+                    }
+                }
+            } catch (_) {}
+        }
+
+        return merged;
+    }
+
     backupLocalVendorContacts(localContacts) {
         if (!Array.isArray(localContacts) || localContacts.length === 0) return null;
         try {
@@ -3111,6 +3180,7 @@ class AetherPMO {
      * Load state from local storage or populate default mock data
      */
     async loadState() {
+        this._isTemporaryUnauthState = false;
         if (this.useSupabase) {
             await this.loadStateFromSupabase();
         } else {
@@ -3131,6 +3201,8 @@ class AetherPMO {
                     if (!this.state.meetingMinutes) this.state.meetingMinutes = [];
                     if (!this.state.resources) this.state.resources = this.getDefaultResources();
         if (!this.state.customerContacts) this.state.customerContacts = this.getDefaultCustomerContacts();
+        const recoveredVendors = this.readLocalVendorContactsFromAllSources(this.state);
+        if (recoveredVendors.length > 0) this.state.vendorContacts = recoveredVendors;
         if (!this.state.vendorContacts) this.state.vendorContacts = this.getDefaultVendorContacts();
                     if (!this.state.contracts) this.state.contracts = this.getDefaultContracts();
                     if (!this.state.salaries) this.state.salaries = this.getDefaultSalaries();
@@ -3516,11 +3588,12 @@ class AetherPMO {
             });
 
             // LocalStorage fallback merge & safe non-destructive vendor_contacts migration
-            let localVendorContacts = [];
+            let parsedLocalState = null;
             try {
                 const storedStateStr = localStorage.getItem('aether_pms_state');
                 if (storedStateStr) {
                     const localState = JSON.parse(storedStateStr);
+                    parsedLocalState = localState;
                     if (localState && Array.isArray(localState.projects)) {
                         this.state.projects.forEach(p => {
                             const lp = localState.projects.find(x => x.id === p.id || (p.projectCode && x.projectCode === p.projectCode));
@@ -3539,9 +3612,6 @@ class AetherPMO {
                     if (localState && localState.projectMethodologies) {
                         this.state.projectMethodologies = Object.assign({}, localState.projectMethodologies, this.state.projectMethodologies || {});
                     }
-                    if (localState && Array.isArray(localState.vendorContacts)) {
-                        localVendorContacts = localState.vendorContacts;
-                    }
                     if (localState && Array.isArray(localState.customerContacts)) {
                         this.state.customerContacts = localState.customerContacts;
                     }
@@ -3549,6 +3619,9 @@ class AetherPMO {
             } catch (mergeErr) {
                 console.warn('[Supabase Load] Error merging local state:', mergeErr);
             }
+
+            // 전용 캐시 + aether_pms_state + 백업 키 전체에서 로컬 협력업체 담당자 복구
+            const localVendorContacts = this.readLocalVendorContactsFromAllSources(parsedLocalState);
 
             // 기존 localStorage 협력업체 담당자 데이터는 항상 먼저 백업 (유실 방지)
             if (localVendorContacts.length > 0) {
@@ -3600,8 +3673,10 @@ class AetherPMO {
                 } else {
                     this.state.vendorContacts = dbMappedVendors;
                 }
+                this.persistLocalVendorContactsCache(this.state.vendorContacts);
             } else if (localVendorContacts.length > 0) {
                 this.state.vendorContacts = localVendorContacts;
+                this.persistLocalVendorContactsCache(this.state.vendorContacts);
             }
 
             // 템플릿 데이터만 분리하여 globalTemplates에 매핑
@@ -4966,7 +5041,29 @@ class AetherPMO {
     /**
      * Generate rich initial mockup database for demonstration
      */
-    loadMockData() {
+    loadMockData(options = {}) {
+        const { persist = true, resetContacts = false } = options || {};
+        let preservedVendorContacts = null;
+        let preservedCustomerContacts = null;
+        if (!resetContacts) {
+            const recoveredVendors = this.readLocalVendorContactsFromAllSources();
+            if (recoveredVendors.length > 0) {
+                preservedVendorContacts = recoveredVendors;
+            } else if (this.state && Array.isArray(this.state.vendorContacts) && this.state.vendorContacts.length > 0) {
+                preservedVendorContacts = this.state.vendorContacts;
+            }
+            if (this.state && Array.isArray(this.state.customerContacts) && this.state.customerContacts.length > 0) {
+                preservedCustomerContacts = this.state.customerContacts;
+            } else {
+                try {
+                    const stored = localStorage.getItem('aether_pms_state');
+                    const parsed = stored ? JSON.parse(stored) : null;
+                    if (parsed && Array.isArray(parsed.customerContacts) && parsed.customerContacts.length > 0) {
+                        preservedCustomerContacts = parsed.customerContacts;
+                    }
+                } catch (_) {}
+            }
+        }
         this.state.users = this.getDefaultUsers();
         this.state.userRole = 'PM';
         this.state.recentlyDownloaded = [];
@@ -5605,6 +5702,8 @@ class AetherPMO {
             globalTemplates: this.getDefaultGlobalTemplates(),
             projectMembers: this.getDefaultProjectMembers(),
             resources: this.getDefaultResources(),
+            vendorContacts: preservedVendorContacts || this.getDefaultVendorContacts(),
+            customerContacts: preservedCustomerContacts || this.getDefaultCustomerContacts(),
             theme: 'dark'
         };
 
@@ -5613,7 +5712,9 @@ class AetherPMO {
             this.preloadTemplateSlotsForProject(p.id);
         });
 
-        this.saveState();
+        if (persist !== false && !this._isTemporaryUnauthState) {
+            this.saveState();
+        }
     }
 
     /**
@@ -28916,6 +29017,7 @@ renderTodayTasksRoleBased(todayStr) {
             if (typeof this.showToast === 'function') this.showToast(`${ids.length}개의 연락처가 삭제되었습니다.`);
         } catch (err) {
             this.state.vendorContacts = prevVendors;
+            this.persistLocalVendorContactsCache(this.state.vendorContacts);
             try { if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state)); } catch (_) {}
             const errMsg = this.formatVendorDbError(err);
             console.error('[deleteSelectedVendorContacts] DB delete failed:', err);
@@ -29074,6 +29176,7 @@ renderTodayTasksRoleBased(todayStr) {
                     else alert(msg);
                 } catch (dbErr) {
                     this.state.vendorContacts = prevVendors;
+                    this.persistLocalVendorContactsCache(this.state.vendorContacts);
                     try { if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state)); } catch (_) {}
                     const errMsg = this.formatVendorDbError(dbErr);
                     console.error('[uploadVendorContactsExcel] DB save failed:', dbErr);
@@ -29225,6 +29328,7 @@ renderTodayTasksRoleBased(todayStr) {
             await this.saveState('vendor_contact_upsert', dataObj);
             delete dataObj._isNew;
             this.setVendorContactsMigrationMeta({ allDeletedByUser: false });
+            this.persistLocalVendorContactsCache(this.state.vendorContacts);
             try {
                 if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state));
             } catch (_) {}
@@ -29233,6 +29337,7 @@ renderTodayTasksRoleBased(todayStr) {
             if (typeof this.showToast === 'function') this.showToast('협력업체 담당자 정보가 저장되었습니다.');
         } catch (err) {
             this.state.vendorContacts = prevVendors;
+            this.persistLocalVendorContactsCache(this.state.vendorContacts);
             try {
                 if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state));
             } catch (_) {}
@@ -29258,6 +29363,7 @@ renderTodayTasksRoleBased(todayStr) {
             if (typeof this.showToast === 'function') this.showToast('업체 연락처가 삭제되었습니다.');
         } catch (err) {
             this.state.vendorContacts = prevVendors;
+            this.persistLocalVendorContactsCache(this.state.vendorContacts);
             try { if (!this.demoMode) localStorage.setItem('aether_pms_state', JSON.stringify(this.state)); } catch (_) {}
             const errMsg = this.formatVendorDbError(err);
             console.error('[deleteVendorContact] DB delete failed:', err);
@@ -29397,7 +29503,7 @@ renderTodayTasksRoleBased(todayStr) {
                     // Cascade delete will clean up dependent tables
                     const { error } = await this.supabase.from('projects').delete().neq('id', '00000000-0000-0000-0000-000000000000');
                     if (error) throw error;
-                    this.loadMockData();
+                    this.loadMockData({ persist: true, resetContacts: true });
                     await this.migrateLocalDataToSupabase();
                     alert('기본 샘플 데이터로 복원이 완료되었습니다. 페이지를 새로고침합니다.');
                     window.location.reload();
@@ -29409,7 +29515,8 @@ renderTodayTasksRoleBased(todayStr) {
                 }
             }
             localStorage.removeItem('aether_pms_state');
-            this.loadMockData();
+            localStorage.removeItem('aether_pms_vendor_contacts_v1');
+            this.loadMockData({ persist: true, resetContacts: true });
             alert('기본 샘플 데이터로 복원이 완료되었습니다. 페이지를 새로고침합니다.');
             window.location.reload();
         }
